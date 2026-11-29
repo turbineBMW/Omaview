@@ -153,7 +153,8 @@ Item {
       appMenu: { appId: root.contextAppId, actions: root.contextActions,
         x: appMenu.card.x, y: appMenu.card.y, w: appMenu.card.width, rowHeight: root.contextRowHeight },
       dockSlots: overviewDock.slotGeometry(), dockDragging: overviewDock.dragging, dockDropValid: overviewDock.dropValid,
-      dockScale: overviewDock.scale, desktopDock: root.desktopDockEnabled, desktopDocks: root.desktopDockStatus(),
+      dockScale: overviewDock.scale, dockWidth: overviewDock.width * overviewDock.scale, dockFitScale: overviewDock.fitScale,
+      desktopDock: root.desktopDockEnabled, desktopDocks: root.desktopDockStatus(),
       settings: root.effectiveSettings(), theme: root.themeDockStatus(),
       iconPick: iconPickProc.running ? iconPickProc.appId : "", iconOverrides: root.iconOverrides,
       workspaceMotion: { running: workspaceAnimation.running, position: root.workspacePosition,
@@ -1818,6 +1819,7 @@ Item {
   // any screen edge, reserving space in "always" mode or auto-hiding in
   // "first-app" / "hidden" modes. Opening the overview scales its dock up out
   // of a visible bottom desktop dock.
+  readonly property real dockMaxFraction: 0.85
   readonly property real desktopDockScale: root.desktopDockIconSize / Math.max(1, root.dockIcon)
   readonly property int desktopPopupRoom: root.contextRowHeight * 11 + Style.space(28)
   readonly property int desktopHorizontalPopupRoom: Style.space(280)
@@ -1831,6 +1833,15 @@ Item {
     return false
   }
 
+  function desktopDockEntryScale(screen) {
+    for (var i = 0; i < desktopDocks.instances.length; i++) {
+      var window = desktopDocks.instances[i]
+      if (window.screen === screen && window.contentShown && overviewDock.fitScale > 0)
+        return (root.desktopDockScale * window.dock.fitScale) / overviewDock.fitScale
+    }
+    return root.desktopDockScale
+  }
+
   function desktopDockStatus() {
     var result = []
     for (var i = 0; i < desktopDocks.instances.length; i++) {
@@ -1838,7 +1849,9 @@ Item {
       result.push({ screen: window.screen ? window.screen.name : "", visible: window.visible,
         position: window.position, visibility: root.desktopDockVisibility,
         autohide: window.autohide, tucked: window.tucked, revealed: window.revealed,
-        exclusiveZone: window.exclusiveZone, slots: window.dock.slotGeometry(),
+        exclusiveZone: window.exclusiveZone, width: window.dock.width * window.dock.scale,
+        height: window.dock.height * window.dock.scale, fitScale: window.dock.fitScale,
+        slots: window.dock.slotGeometry(),
         menu: { appId: window.menuAppId, source: window.menuSource, actions: window.menuActions,
           rows: window.menuActions.map(function(_, index) { return window.menuRow(index) }) } })
     }
@@ -2076,8 +2089,8 @@ Item {
           items: root.dockItems
           pinnedOrder: root.pinned
           launchingKeys: root.launchingApps
-          maxWidth: (desktopPanel.width - root.edge * 2) / root.desktopDockScale
-          maxHeight: (desktopPanel.height - root.edge * 2) / root.desktopDockScale
+          maxWidth: ((desktopPanel.width > 0 ? desktopPanel.width : (desktopPanel.screen ? desktopPanel.screen.width : 0)) * root.dockMaxFraction) / Math.max(0.01, root.desktopDockScale)
+          maxHeight: ((desktopPanel.height > 0 ? desktopPanel.height : (desktopPanel.screen ? desktopPanel.screen.height : 0)) * root.dockMaxFraction) / Math.max(0.01, root.desktopDockScale)
           iconSize: root.dockIcon
           spacing: root.dockSpacing
           padding: root.dockPadding
@@ -2146,7 +2159,10 @@ Item {
       if (visible) {
         keyCatcher.forceActiveFocus()
         // Grow out of the desktop dock when it is visible along the bottom edge.
-        if (root.desktopDockVisibleAtBottom(panel.screen)) dockEntry.restart()
+        if (root.desktopDockVisibleAtBottom(panel.screen)) {
+          dockEntry.from = root.desktopDockEntryScale(panel.screen)
+          dockEntry.restart()
+        }
       } else {
         root.setDockHints(false)
         dockEntry.stop()
@@ -2684,7 +2700,7 @@ Item {
         anchors.bottomMargin: root.desktopDockEnabled && root.desktopDockPosition === "bottom" ? root.desktopDockMargin : root.edge
         anchors.horizontalCenter: parent.horizontalCenter
         transformOrigin: Item.Bottom
-        maxWidth: parent.width - root.edge * 2
+        maxWidth: (parent.width > 0 ? parent.width : (panel.screen ? panel.screen.width : 0)) * root.dockMaxFraction
         iconSize: root.dockIcon
         spacing: root.dockSpacing
         padding: root.dockPadding

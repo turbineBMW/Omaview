@@ -904,6 +904,50 @@ try:
     assert all(p["radius"] > 0 for p in observed()["previews"])
     shell("hide", "turbinebmw.omaview")
     print("PASS: strip previews use the same rounding and pick up runtime changes on reopen", flush=True)
+
+    # Overflowing docks shrink proportionally so neither the overview dock nor
+    # the desktop dock exceeds 85% of the monitor along its main axis.
+    crowd_pins = []
+    for i in range(26):
+        app_id = f"omaview-crowd-{i:02d}"
+        crowd_pins.append(app_id)
+        (applications / f"{app_id}.desktop").write_text(
+            f"[Desktop Entry]\nType=Application\nName=Omaview Crowd {i:02d}\n"
+            f"Exec=foot -a {app_id} sleep 600\nIcon=utilities-terminal\nTerminal=false\n")
+    pin_file.write_text(json.dumps(crowd_pins) + "\n")
+    settings_file.write_text(json.dumps({"desktopDock": True}) + "\n")
+    shell_process.terminate()
+    shell_process.wait(timeout=5)
+    shell_process = subprocess.Popen(shell_command, env=env, stdout=shell_log, stderr=shell_log)
+    processes.append(shell_process)
+    wait_for(lambda: subprocess.run(["omarchy-shell", "shell", "ping"], env=env,
+              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0, timeout=15)
+    shell("setPluginEnabled", "omarchy.dock", "false")
+    wait_for(lambda: ipc("ping") == "ok", timeout=15)
+    monitor_info = compositor()["monitors"][0]
+    max_w = monitor_info["width"] * 0.85
+    max_h = monitor_info["height"] * 0.85
+    wait_for(lambda: observed()["desktopDocks"] and len(observed()["desktopDocks"][0]["slots"]) >= 26
+             and observed()["desktopDocks"][0]["fitScale"] < 1
+             and ((observed()["desktopDocks"][0]["slots"][-1]["x"] + observed()["desktopDocks"][0]["slots"][-1]["w"])
+                  - observed()["desktopDocks"][0]["slots"][0]["x"]) <= observed()["desktopDocks"][0]["width"] + 0.5)
+    crowded_desktop = observed()["desktopDocks"][0]
+    assert crowded_desktop["width"] <= max_w + 0.5, (crowded_desktop["width"], max_w)
+    shell("summon", "turbinebmw.omaview", "{}")
+    wait_for(lambda: observed()["opened"] and observed()["panelVisible"] and len(observed()["dockSlots"]) >= 26
+             and abs(observed()["dockScale"] - 1) < 0.001 and observed()["dockFitScale"] < 1
+             and ((observed()["dockSlots"][-1]["x"] + observed()["dockSlots"][-1]["w"])
+                  - observed()["dockSlots"][0]["x"]) <= observed()["dockWidth"] + 0.5)
+    crowded_overview = observed()
+    assert crowded_overview["dockWidth"] <= max_w + 0.5, (crowded_overview["dockWidth"], max_w)
+    shell("hide", "turbinebmw.omaview")
+    assert ipc("setting", "desktopDockPosition=left") == '"left"'
+    wait_for(lambda: observed()["desktopDocks"][0]["position"] == "left" and observed()["desktopDocks"][0]["fitScale"] < 1
+             and ((observed()["desktopDocks"][0]["slots"][-1]["y"] + observed()["desktopDocks"][0]["slots"][-1]["h"])
+                  - observed()["desktopDocks"][0]["slots"][0]["y"]) <= observed()["desktopDocks"][0]["height"] + 0.5)
+    crowded_vertical = observed()["desktopDocks"][0]
+    assert crowded_vertical["height"] <= max_h + 0.5, (crowded_vertical["height"], max_h)
+    print("PASS: crowded overview and desktop docks shrink to stay within 85% of the monitor", flush=True)
 except Exception:
     for name in ("shell.log", "hyprland.log"):
         path = base / name

@@ -152,11 +152,39 @@ Rectangle {
     Qt.callLater(dock.clearDrag)
   }
 
+  readonly property int separatorCount: {
+    var count = 0
+    for (var i = 0; i < displayItems.length; i++) if (displayItems[i].sepBefore) count++
+    return count
+  }
+  readonly property real cellPadAlong: Style.space(8)
+  readonly property real cellPadAcross: Style.space(10)
+  readonly property real fixedAlong: separatorCount
+  readonly property real scalableAlong: displayItems.length > 0
+    ? displayItems.length * (iconSize + cellPadAlong)
+      + (Math.max(0, displayItems.length - 1) + separatorCount) * spacing
+      + padding * 2
+    : 0
+  readonly property real naturalAlong: scalableAlong + fixedAlong
+  readonly property real maxAlong: vertical ? maxHeight : maxWidth
+  readonly property real fitScale: maxAlong > 0 && naturalAlong > maxAlong
+    ? Math.max(0.05, Math.min(1, (maxAlong - fixedAlong) / Math.max(1, scalableAlong)))
+    : 1
+  readonly property real effectiveIconSize: iconSize * fitScale
+  readonly property real effectiveSpacing: spacing * fitScale
+  readonly property real effectivePadding: padding * fitScale
+  readonly property real effectiveCellPadAlong: cellPadAlong * fitScale
+  readonly property real effectiveCellPadAcross: cellPadAcross * fitScale
+
   // The cross-axis gets less padding than the ends; the running dots already
   // sit along the screen-edge side of each icon's cell.
-  width: vertical ? iconSize + Style.space(10) + padding * 1.2 : Math.min(maxWidth, dockGrid.implicitWidth + padding * 2)
-  height: vertical ? Math.min(maxHeight, dockGrid.implicitHeight + padding * 2) : iconSize + Style.space(10) + padding * 1.2
-  radius: Math.max(Style.cornerRadius, Style.space(12))
+  width: vertical
+    ? effectiveIconSize + effectiveCellPadAcross + effectivePadding * 1.2
+    : (maxWidth > 0 ? Math.min(maxWidth, dockGrid.implicitWidth + effectivePadding * 2) : dockGrid.implicitWidth + effectivePadding * 2)
+  height: vertical
+    ? (maxHeight > 0 ? Math.min(maxHeight, dockGrid.implicitHeight + effectivePadding * 2) : dockGrid.implicitHeight + effectivePadding * 2)
+    : effectiveIconSize + effectiveCellPadAcross + effectivePadding * 1.2
+  radius: Math.max(Style.cornerRadius, Style.space(12)) * fitScale
   color: Util.alpha(backgroundColor, backgroundOpacity)
   border.width: borderVisible ? 1 : 0
   border.color: borderColor
@@ -181,7 +209,7 @@ Rectangle {
     id: dockGrid
     anchors.centerIn: parent
     columns: dock.vertical ? 1 : Math.max(1, dockIcons.count)
-    spacing: dock.spacing
+    spacing: dock.effectiveSpacing
 
     Repeater {
       id: dockIcons
@@ -192,8 +220,8 @@ Rectangle {
         required property string key
         readonly property var item: dock.itemsByKey[key] || dock.emptyItem
         readonly property string shortcutLetter: dock.letterFor(key)
-        columns: dock.vertical ? 1 : 2
-        spacing: dock.spacing
+        columns: dock.vertical || !dockSlot.item.sepBefore ? 1 : 2
+        spacing: dockSlot.item.sepBefore ? dock.effectiveSpacing : 0
 
         Item {
           visible: dockSlot.item.sepBefore
@@ -202,8 +230,8 @@ Rectangle {
 
           Rectangle {
             anchors.centerIn: parent
-            width: dock.vertical ? dock.iconSize * 0.7 : 1
-            height: dock.vertical ? 1 : dock.iconSize * 0.7
+            width: dock.vertical ? dock.effectiveIconSize * 0.7 : 1
+            height: dock.vertical ? 1 : dock.effectiveIconSize * 0.7
             color: Util.alpha(Color.foreground, 0.25)
           }
         }
@@ -212,8 +240,8 @@ Rectangle {
           id: dockItem
           readonly property bool launching: !!dock.launchingKeys[dockSlot.key]
           property real pulse: 1
-          width: dock.vertical ? dock.iconSize + Style.space(10) : dock.iconSize + Style.space(8)
-          height: dock.vertical ? dock.iconSize + Style.space(8) : dock.iconSize + Style.space(10)
+          width: dock.vertical ? dock.effectiveIconSize + dock.effectiveCellPadAcross : dock.effectiveIconSize + dock.effectiveCellPadAlong
+          height: dock.vertical ? dock.effectiveIconSize + dock.effectiveCellPadAlong : dock.effectiveIconSize + dock.effectiveCellPadAcross
           opacity: dock.dragging && dock.pressedItem && dock.pressedItem.key === dockSlot.key ? 0.3 : 1
 
           SequentialAnimation {
@@ -226,19 +254,19 @@ Rectangle {
 
           Rectangle {
             anchors.fill: parent
-            radius: Style.space(10)
+            radius: Style.space(10) * dock.fitScale
             color: dockMouse.containsMouse ? Color.menu.selectedBackground : "transparent"
           }
 
           Image {
             id: dockImage
-            width: dock.iconSize
-            height: dock.iconSize
-            x: dock.position === "left" ? (dockMouse.containsMouse ? Style.space(10) : Style.space(8))
-              : dock.position === "right" ? (dockMouse.containsMouse ? 0 : Style.space(2))
+            width: dock.effectiveIconSize
+            height: dock.effectiveIconSize
+            x: dock.position === "left" ? (dockMouse.containsMouse ? Style.space(10) * dock.fitScale : Style.space(8) * dock.fitScale)
+              : dock.position === "right" ? (dockMouse.containsMouse ? 0 : Style.space(2) * dock.fitScale)
               : (parent.width - width) / 2
-            y: dock.position === "top" ? (dockMouse.containsMouse ? Style.space(10) : Style.space(8))
-              : dock.position === "bottom" ? (dockMouse.containsMouse ? 0 : Style.space(2))
+            y: dock.position === "top" ? (dockMouse.containsMouse ? Style.space(10) * dock.fitScale : Style.space(8) * dock.fitScale)
+              : dock.position === "bottom" ? (dockMouse.containsMouse ? 0 : Style.space(2) * dock.fitScale)
               : (parent.height - height) / 2
             scale: dockMouse.containsMouse ? 1.12 : 1.0
             opacity: dockItem.launching ? dockItem.pulse : 1
@@ -253,7 +281,7 @@ Rectangle {
 
           Grid {
             columns: dock.vertical ? 1 : 3
-            spacing: Style.space(3)
+            spacing: Math.max(1, Style.space(3) * dock.fitScale)
             x: dock.position === "left" ? 0
               : dock.position === "right" ? parent.width - width
               : (parent.width - width) / 2
@@ -264,8 +292,8 @@ Rectangle {
               model: Math.min(3, dockSlot.item.windows.length)
               delegate: Rectangle {
                 required property int index
-                width: dock.vertical ? Style.space(4) : (index === 0 ? Style.space(10) : Style.space(4))
-                height: dock.vertical ? (index === 0 ? Style.space(10) : Style.space(4)) : Style.space(4)
+                width: dock.vertical ? Math.max(2, Style.space(4) * dock.fitScale) : (index === 0 ? Math.max(4, Style.space(10) * dock.fitScale) : Math.max(2, Style.space(4) * dock.fitScale))
+                height: dock.vertical ? (index === 0 ? Math.max(4, Style.space(10) * dock.fitScale) : Math.max(2, Style.space(4) * dock.fitScale)) : Math.max(2, Style.space(4) * dock.fitScale)
                 radius: Math.min(width, height) / 2
                 color: Color.accent
               }
@@ -276,11 +304,11 @@ Rectangle {
             visible: dock.hintsVisible && dockSlot.shortcutLetter !== ""
             anchors.top: dockImage.top
             anchors.right: dockImage.right
-            anchors.topMargin: -Style.space(3)
-            anchors.rightMargin: -Style.space(3)
-            width: Style.space(20)
+            anchors.topMargin: -Style.space(3) * dock.fitScale
+            anchors.rightMargin: -Style.space(3) * dock.fitScale
+            width: Math.max(Style.space(14), Style.space(20) * dock.fitScale)
             height: width
-            radius: Style.space(6)
+            radius: Style.space(6) * dock.fitScale
             color: Color.accent
             border.width: Math.max(1, Style.space(1))
             border.color: Color.background
@@ -291,7 +319,7 @@ Rectangle {
               text: dockSlot.shortcutLetter
               color: Color.background
               font.family: Style.font.family
-              font.pixelSize: Style.font.caption
+              font.pixelSize: Math.max(9, Math.round(Style.font.caption * dock.fitScale))
               font.bold: true
             }
           }
@@ -365,8 +393,8 @@ Rectangle {
 
   Rectangle {
     visible: dock.dragging && dock.dropValid
-    width: dock.vertical ? dock.iconSize : Style.space(3)
-    height: dock.vertical ? Style.space(3) : dock.iconSize
+    width: dock.vertical ? dock.effectiveIconSize : Math.max(2, Style.space(3) * dock.fitScale)
+    height: dock.vertical ? Math.max(2, Style.space(3) * dock.fitScale) : dock.effectiveIconSize
     x: dock.vertical ? (parent.width - width) / 2 : dock.dropPos - width / 2
     y: dock.vertical ? dock.dropPos - height / 2 : (parent.height - height) / 2
     radius: Math.min(width, height) / 2
@@ -378,7 +406,7 @@ Rectangle {
     visible: dock.dragging
     x: dock.dragPoint.x - width / 2
     y: dock.dragPoint.y - height / 2
-    width: dock.iconSize
+    width: dock.effectiveIconSize
     height: width
     source: dock.pressedItem && dock.iconSource ? dock.iconSource(dock.pressedItem.icon) : ""
     sourceSize.width: 128
