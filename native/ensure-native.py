@@ -17,7 +17,7 @@ import subprocess
 import sys
 
 
-PLUGIN_VERSION = "1.1.3"
+PLUGIN_VERSION = "1.1.4"
 BUILD_RECIPE = "omaview-native-v2"
 PACKAGES = (
     "hyprland",
@@ -184,7 +184,7 @@ def running_abi(hyprctl: str, environment: dict[str, str]) -> str:
     )
     abi = version.get("abiHash") if isinstance(version, dict) else None
     if not isinstance(abi, str) or not SAFE_COMPONENT.fullmatch(abi):
-        fail("Hyprland does not expose a safe ABI identifier. This companion is tested with Hyprland 0.56.2.")
+        fail("Hyprland does not expose a safe ABI identifier. This companion is tested with Hyprland 0.57.0.")
     return abi
 
 

@@ -3,12 +3,12 @@
 #include <hyprland/src/desktop/state/LayerState.hpp>
 #include <hyprland/src/desktop/state/WindowState.hpp>
 #include <hyprland/src/desktop/view/LayerSurface.hpp>
-#include <hyprland/src/desktop/view/Window.hpp>
+#include <hyprland/src/desktop/view/window/Window.hpp>
 #include <hyprland/src/managers/input/InputManager.hpp>
 #include <hyprland/src/managers/SessionLockManager.hpp>
 #include <hyprland/src/managers/SeatManager.hpp>
-#include <hyprland/src/managers/EventManager.hpp>
-#include <hyprland/src/debug/HyprCtl.hpp>
+#include <hyprland/src/ipc/s1/S1.hpp>
+#include <hyprland/src/ipc/s2/S2.hpp>
 #include <hyprland/src/managers/screenshare/ScreenshareManager.hpp>
 #include <hyprland/src/state/MonitorState.hpp>
 
@@ -29,14 +29,14 @@ PHLLS overview() {
     for (const auto& layer : Desktop::layerState()->layers()) {
         // Only the nonexclusive overview participates. Other shell panels and
         // secure surfaces keep Hyprland's normal focus policy.
-        if (layer->m_mapped && layer->m_namespace == NAMESPACE && layer->m_layerSurface && layer->m_layerSurface->m_current.interactivity == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND)
+        if (layer->m_mapped && layer->m_namespace == NAMESPACE && layer->m_layerSurface && layer->m_layerSurface->m_current.keyboardInteractivity == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND)
             return layer;
     }
     return nullptr;
 }
 
 void routeKeyboard() {
-    if (g_pSessionLockManager->isSessionLocked() || !g_pInputManager->m_exclusiveLSes.empty() || g_pSeatManager->m_seatGrab)
+    if (g_pSessionLockManager->isSessionLocked() || !g_pInputManager->m_exclusiveKeyboardLSes.empty() || g_pSeatManager->m_seatGrab)
         return;
     const auto layer = overview();
     if (!layer)
@@ -56,7 +56,7 @@ void copyOverviewFrames(PHLMONITOR monitor) {
     if (!surface)
         return;
 
-    // Hyprland 0.56.2 skips window capture when the real window is outside
+    // Hyprland 0.56.2 and later skip window capture when the real window is outside
     // its monitor. Its export renderer already supports those windows.
     // Complete only Omaview's pending offscreen captures at the same output
     // commit stage as the normal manager. copy() retains all permission,
@@ -110,7 +110,7 @@ void geometryChanged() {
     }
     if (geometry != lastGeometry) {
         lastGeometry = std::move(geometry);
-        g_pEventManager->postEvent({"omaview", "geometry"});
+        IPC::Socket2::sock()->postEvent({"omaview", "geometry"});
     }
 }
 }
@@ -123,12 +123,13 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
 
     // Read the standard IPC serializers in one compositor turn, so window,
     // workspace and focus data cannot come from different actions.
-    if (!HyprlandAPI::registerHyprCtlCommand(handle, {"omaview-state", true,
-        [](eHyprCtlOutputFormat, std::string) {
-            return "{\"clients\":" + g_pHyprCtl->getReply("j/clients")
-                 + ",\"monitors\":" + g_pHyprCtl->getReply("j/monitors")
-                 + ",\"workspaces\":" + g_pHyprCtl->getReply("j/workspaces")
-                 + ",\"activewindow\":" + g_pHyprCtl->getReply("j/activewindow") + "}";
+    if (!HyprlandAPI::registerHyprCtlCommand(handle, {"omaview-state", IPC::Socket1::COMMAND_MATCH_EXACT,
+        [](const IPC::Socket1::SRequest&) -> IPC::Socket1::SResponse {
+            const auto& socket = IPC::Socket1::sock();
+            return "{\"clients\":" + socket->invoke("j/clients")
+                 + ",\"monitors\":" + socket->invoke("j/monitors")
+                 + ",\"workspaces\":" + socket->invoke("j/workspaces")
+                 + ",\"activewindow\":" + socket->invoke("j/activewindow") + "}";
         }}))
         throw std::runtime_error("Omaview: could not register state command");
 
@@ -148,13 +149,13 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     listeners.emplace_back(Event::bus()->m_events.monitor.removed.listen(
         [](PHLMONITOR monitor) { captureListeners.erase(monitor->m_id); }));
 
-    return {"omaview", "Native focus, geometry and overview captures for the Omaview shell", "turbinebmw", "1.1.3"};
+    return {"omaview", "Native focus, geometry and overview captures for the Omaview shell", "turbinebmw", "1.1.4"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
     listeners.clear();
     captureListeners.clear();
     lastGeometry.clear();
-    if (g_pEventManager)
-        g_pEventManager->postEvent({"omaview", "unloaded"});
+    if (IPC::Socket2::sock())
+        IPC::Socket2::sock()->postEvent({"omaview", "unloaded"});
 }

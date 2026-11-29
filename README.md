@@ -7,7 +7,7 @@ menus, and a dock. Inspired by niri's overview and GNOME's app grid.
 
 ## Install
 
-Requires Omarchy with Quickshell. Tested with **Hyprland 0.56.2**; other
+Requires Omarchy with Quickshell. Tested with **Hyprland 0.57**; other
 versions haven't been validated.
 
 ```bash
