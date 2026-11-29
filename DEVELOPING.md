@@ -36,7 +36,7 @@ in a single compositor turn. `omaview>>geometry` events indicate changed layout
 coordinates. The QML view reads those observations and sends normal dispatches.
 Window capture stops while the overview is closed.
 
-Hyprland 0.56.2 normally skips capture frames for windows entirely outside their
+Hyprland 0.56.2 and later normally skip capture frames for windows entirely outside their
 desktop monitor. The companion completes the overview's pending frames for
 those windows through Hyprland's existing capture renderer. Capture permissions
 and `no_screen_share` rules still apply. This uses internal capture interfaces
