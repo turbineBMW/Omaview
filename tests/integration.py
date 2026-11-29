@@ -206,6 +206,9 @@ try:
     processes.append(shell_process)
     wait_for(lambda: subprocess.run(["omarchy-shell", "shell", "ping"], env=env,
               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0, timeout=15)
+    # Disable the stock dock so pointer checks against Omaview's desktop dock
+    # at the bottom edge are not intercepted by a second Top-layer dock.
+    shell("setPluginEnabled", "omarchy.dock", "false")
 
     # Use the real installer and the real shell, not a mock plugin loader.
     run("git", "init", "-q", str(plugin))
@@ -725,9 +728,10 @@ try:
 
     press_in_dock(padding_point(), 273)
     wait_for(lambda: desktop_menu()["source"] == "desktopBackground")
-    assert [a["label"] for a in desktop_menu()["actions"]] == ["Show on desktop", "Border", "Background", "Opacity",
-                                                                "Icon size", "Margin", "Spacing", "Padding",
-                                                                "Reset to defaults"]
+    assert [a["label"] for a in desktop_menu()["actions"]] == ["Show on desktop", "Position", "Visibility", "Border",
+                                                                "Background", "Opacity", "Icon size", "Margin",
+                                                                "Spacing", "Padding", "Reset to defaults"]
+    assert row_value("Position") == "bottom" and row_value("Visibility") == "always"
     assert row_value("Margin") == "14" and row_value("Icon size") == "35" and row_value("Opacity") == "85%"
     menu_press("Margin", "inc")
     wait_for(lambda: observed()["settings"]["desktopDockMargin"] == 16 and row_value("Margin") == "16")
@@ -749,6 +753,57 @@ try:
     press_in_dock(padding_point())
     wait_for(lambda: not desktop_menu()["source"])
     print("PASS: the desktop dock's settings panel stays open, steps each value in place and resets to defaults", flush=True)
+
+    # Ported Omarchy dock behaviors: edge positions, auto-hide visibility modes,
+    # minimized window restoration, and running app context menu (New window / Quit).
+    assert ipc("setting", "desktopDockPosition=left") == '"left"'
+    wait_for(lambda: observed()["desktopDocks"][0]["position"] == "left" and dock_layer()["w"] < dock_layer()["h"])
+    left_slots = observed()["desktopDocks"][0]["slots"]
+    assert left_slots[1]["y"] > left_slots[0]["y"], "Vertical dock slots must stack top to bottom"
+    assert ipc("setting", "desktopDockPosition=bottom") == '"bottom"'
+    wait_for(lambda: observed()["desktopDocks"][0]["position"] == "bottom" and dock_layer()["w"] > dock_layer()["h"])
+
+    # Auto-hide visibility: "first-app" tucks on an occupied workspace with
+    # exclusiveZone 0, reveals on edge hover, and stays out on an empty workspace.
+    pointer_move(640, 200)
+    assert ipc("setting", "desktopDockVisibility=first-app") == '"first-app"'
+    wait_for(lambda: observed()["desktopDocks"][0]["exclusiveZone"] == 0 and observed()["desktopDocks"][0]["tucked"])
+    # Touch the bottom screen edge to reveal the tucked dock.
+    pointer_move(640, 799)
+    wait_for(lambda: observed()["desktopDocks"][0]["revealed"] and not observed()["desktopDocks"][0]["tucked"])
+    pointer_move(640, 200)
+    wait_for(lambda: observed()["desktopDocks"][0]["tucked"])
+    # Switch to an empty workspace: "first-app" comes out automatically; "hidden" tucks.
+    run("hyprctl", "dispatch", "hl.dsp.focus({ workspace = '9' })")
+    wait_for(lambda: not observed()["desktopDocks"][0]["autohide"] and not observed()["desktopDocks"][0]["tucked"])
+    assert ipc("setting", "desktopDockVisibility=hidden") == '"hidden"'
+    wait_for(lambda: observed()["desktopDocks"][0]["autohide"] and observed()["desktopDocks"][0]["tucked"])
+    assert ipc("setting", "desktopDockVisibility=always") == '"always"'
+    wait_for(lambda: observed()["desktopDocks"][0]["exclusiveZone"] > 0 and not observed()["desktopDocks"][0]["tucked"])
+
+    # Minimized window restoration: a window parked on special:minimized stays
+    # in the dock and returns to the active workspace when clicked.
+    launch_entry = next(d for d in observed()["dock"] if d["appId"] == "omaview-dock-launch" and d["windows"])
+    min_addr = launch_entry["windows"][0]["address"]
+    run("hyprctl", "dispatch", f"hl.dsp.window.move({{ workspace = 'special:minimized', window = 'address:{min_addr}' }})")
+    wait_for(lambda: any(w["address"] == min_addr and w["minimized"]
+                         for d in observed()["dock"] if d["appId"] == "omaview-dock-launch" for w in d["windows"]))
+    here = dock_layer()
+    min_slot = next(s for s in observed()["desktopDocks"][0]["slots"] if s["key"] == "omaview-dock-launch")
+    click({"x": here["x"] + min_slot["x"], "y": here["y"] + min_slot["y"], "w": min_slot["w"], "h": min_slot["h"]})
+    wait_for(lambda: compositor()["activewindow"].get("address") == min_addr
+             and any(c["address"] == min_addr and c["workspace"]["id"] == 9 for c in compositor()["clients"]))
+
+    # Running app right-click menu offers New window and Quit.
+    click({"x": here["x"] + min_slot["x"], "y": here["y"] + min_slot["y"], "w": min_slot["w"], "h": min_slot["h"]}, 273)
+    wait_for(lambda: desktop_menu()["appId"] == "omaview-dock-launch")
+    running_labels = [a["label"] for a in desktop_menu()["actions"]]
+    assert "New window" in running_labels and "Quit" in running_labels, running_labels
+    menu_press("Quit", "row")
+    wait_for(lambda: not any(c["address"] == min_addr for c in compositor()["clients"]))
+    run("hyprctl", "dispatch", "hl.dsp.focus({ workspace = '1' })")
+    wait_for(lambda: next(m for m in compositor()["monitors"] if m["focused"])["activeWorkspace"]["id"] == 1)
+    print("PASS: dock positions, auto-hide visibility, minimized restore, and running app Quit/New window actions work", flush=True)
 
     shell("summon", "turbinebmw.omaview", "{}")
     wait_for(lambda: observed()["panelVisible"])
@@ -780,9 +835,10 @@ try:
     assert saved["desktopDockMargin"] == 30 and saved["desktopDockIconSize"] == 50
     assert saved["desktopDockBorder"] is False and saved["dockBackground"] == "app" and saved["dockOpacity"] == 1
     assert saved["dockSpacing"] == 20 and saved["dockPadding"] == 0
-    assert observed()["settings"] == {"desktopDock": True, "desktopDockMargin": 30, "desktopDockIconSize": 50,
-                                      "desktopDockBorder": False, "dockBackground": "app", "dockOpacity": 1,
-                                      "dockSpacing": 20, "dockPadding": 0}
+    assert observed()["settings"] == {"desktopDock": True, "desktopDockPosition": "bottom",
+                                      "desktopDockVisibility": "always", "desktopDockMargin": 30,
+                                      "desktopDockIconSize": 50, "desktopDockBorder": False, "dockBackground": "app",
+                                      "dockOpacity": 1, "dockSpacing": 20, "dockPadding": 0}
     assert ipc("setting", "dockBackground=bogus") == '"theme"'
     # Let that write land first, or it replaces the file written below.
     wait_for(lambda: (saved_settings() or {}).get("dockBackground") == "theme")
@@ -801,6 +857,9 @@ try:
     processes.append(shell_process)
     wait_for(lambda: subprocess.run(["omarchy-shell", "shell", "ping"], env=env,
               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0, timeout=15)
+    # Disable the stock dock so pointer checks against Omaview's desktop dock
+    # at the bottom edge are not intercepted by a second Top-layer dock.
+    shell("setPluginEnabled", "omarchy.dock", "false")
     wait_for(lambda: ipc("ping") == "ok", timeout=15)
     shell("summon", "turbinebmw.omaview", "{}")
     wait_for(lambda: observed()["opened"] and observed()["nativeReady"] and pinned_order() == reordered)
