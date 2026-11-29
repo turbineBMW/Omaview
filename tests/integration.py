@@ -666,9 +666,17 @@ try:
     # Desktop dock: a Top layer on every screen that reserves its height, with
     # the overview's dock growing out of it on open.
     settings_file = pin_file.with_name("omaview.json")
+
+    def saved_settings():
+        # The shell writes omaview.json shortly after a change, so it can be
+        # missing or mid-replace when polled.
+        try:
+            return json.loads(settings_file.read_text())
+        except (FileNotFoundError, json.JSONDecodeError):
+            return None
     assert ipc("desktopDock", "") == "off" and not observed()["desktopDocks"]
     assert ipc("desktopDock", "on") == "on"
-    wait_for(lambda: json.loads(settings_file.read_text()) == {"desktopDock": True})
+    wait_for(lambda: saved_settings() == {"desktopDock": True})
     wait_for(lambda: observed()["desktopDocks"] and all(d["visible"] for d in observed()["desktopDocks"]))
 
     def dock_layer():
@@ -693,6 +701,54 @@ try:
     wait_for(lambda: compositor()["activewindow"].get("address") == address)
     assert not observed()["opened"]
     print("PASS: desktop dock reserves space, mirrors the overview dock, and focuses apps while the overview is closed", flush=True)
+
+    # Right-clicking the desktop dock's padding opens a settings panel that
+    # stays open while its switches and − / + steppers change omaview.json.
+    def desktop_menu():
+        return observed()["desktopDocks"][0]["menu"]
+
+    def press_in_dock(point, button=272):
+        here = dock_layer()
+        click({"x": here["x"] + point["x"] - 1, "y": here["y"] + point["y"] - 1, "w": 2, "h": 2}, button)
+
+    def padding_point():
+        first = observed()["desktopDocks"][0]["slots"][0]
+        return {"x": first["x"] - 3, "y": first["y"] + first["h"] / 2}
+
+    def menu_press(label, part):
+        menu = desktop_menu()
+        index = next(i for i, row in enumerate(menu["actions"]) if row["label"] == label)
+        press_in_dock(menu["rows"][index][part])
+
+    def row_value(label):
+        return next(row.get("value") for row in desktop_menu()["actions"] if row["label"] == label)
+
+    press_in_dock(padding_point(), 273)
+    wait_for(lambda: desktop_menu()["source"] == "desktopBackground")
+    assert [a["label"] for a in desktop_menu()["actions"]] == ["Show on desktop", "Border", "Background", "Opacity",
+                                                                "Icon size", "Margin", "Spacing", "Padding",
+                                                                "Reset to defaults"]
+    assert row_value("Margin") == "14" and row_value("Icon size") == "35" and row_value("Opacity") == "85%"
+    menu_press("Margin", "inc")
+    wait_for(lambda: observed()["settings"]["desktopDockMargin"] == 16 and row_value("Margin") == "16")
+    menu_press("Icon size", "dec")
+    wait_for(lambda: observed()["settings"]["desktopDockIconSize"] == 33 and row_value("Icon size") == "33")
+    menu_press("Opacity", "dec")
+    wait_for(lambda: observed()["settings"]["dockOpacity"] == 0.8 and row_value("Opacity") == "80%")
+    menu_press("Background", "inc")
+    wait_for(lambda: observed()["settings"]["dockBackground"] == "bar")
+    menu_press("Border", "row")
+    wait_for(lambda: observed()["settings"]["desktopDockBorder"] is False)
+    assert desktop_menu()["source"] == "desktopBackground"
+    wait_for(lambda: saved_settings() == {
+        "desktopDock": True, "desktopDockMargin": 16, "desktopDockIconSize": 33, "dockOpacity": 0.8,
+        "dockBackground": "bar", "desktopDockBorder": False})
+    menu_press("Reset to defaults", "row")
+    wait_for(lambda: saved_settings() == {"desktopDock": True})
+    wait_for(lambda: row_value("Margin") == "14" and desktop_menu()["source"] == "desktopBackground")
+    press_in_dock(padding_point())
+    wait_for(lambda: not desktop_menu()["source"])
+    print("PASS: the desktop dock's settings panel stays open, steps each value in place and resets to defaults", flush=True)
 
     shell("summon", "turbinebmw.omaview", "{}")
     wait_for(lambda: observed()["panelVisible"])
@@ -719,7 +775,8 @@ try:
     assert ipc("setting", "dockSpacing=20") == "20" and ipc("setting", "dockPadding=-5") == "0"
     wait_for(lambda: gap(observed()["desktopDocks"][0]) > gap(sized) + 8)
     wait_for(lambda: observed()["desktopDocks"][0]["exclusiveZone"] < sized["exclusiveZone"] - 8)
-    saved = json.loads(settings_file.read_text())
+    wait_for(lambda: (saved_settings() or {}).get("dockPadding") == 0)
+    saved = saved_settings()
     assert saved["desktopDockMargin"] == 30 and saved["desktopDockIconSize"] == 50
     assert saved["desktopDockBorder"] is False and saved["dockBackground"] == "app" and saved["dockOpacity"] == 1
     assert saved["dockSpacing"] == 20 and saved["dockPadding"] == 0
@@ -727,12 +784,14 @@ try:
                                       "desktopDockBorder": False, "dockBackground": "app", "dockOpacity": 1,
                                       "dockSpacing": 20, "dockPadding": 0}
     assert ipc("setting", "dockBackground=bogus") == '"theme"'
+    # Let that write land first, or it replaces the file written below.
+    wait_for(lambda: (saved_settings() or {}).get("dockBackground") == "theme")
     settings_file.write_text(json.dumps({"desktopDock": True}) + "\n")
     wait_for(lambda: observed()["settings"]["desktopDockMargin"] == 14 and observed()["settings"]["desktopDockIconSize"] == 35)
     print("PASS: dock margin, icon size, spacing, padding, border and background settings apply live and persist", flush=True)
     assert ipc("desktopDock", "off") == "off"
     wait_for(lambda: not observed()["desktopDocks"] and dock_layer() is None)
-    wait_for(lambda: json.loads(settings_file.read_text()) == {"desktopDock": False})
+    wait_for(lambda: saved_settings() == {"desktopDock": False})
     print("PASS: the overview dock scales up from the desktop dock on open; the setting toggles off again", flush=True)
 
     # Restart only this test shell to prove the saved order is loaded from disk.
