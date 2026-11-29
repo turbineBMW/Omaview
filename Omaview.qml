@@ -292,7 +292,11 @@ Item {
   function updateSettings(patch) {
     var next = ({})
     for (var key in root.settings) next[key] = root.settings[key]
-    for (var changed in patch) next[changed] = patch[changed]
+    // An undefined value removes the key, restoring its default.
+    for (var changed in patch) {
+      if (patch[changed] === undefined) delete next[changed]
+      else next[changed] = patch[changed]
+    }
     root.settings = next
     // Writes are atomic and asynchronous; a second one while the first is in
     // flight would be dropped, so a burst of changes lands as one write.
@@ -1125,20 +1129,43 @@ Item {
       actions.push({ label: "Change icon…", action: "icon" })
       if (root.iconOverrides.indexOf(appId) >= 0) actions.push({ label: "Reset icon", action: "resetIcon" })
     }
-    if (source === "background" || source === "desktopBackground")
+    if (source === "background")
       actions.push({ label: root.desktopDockEnabled ? "Hide dock from desktop" : "Show dock on desktop", action: "desktopDock" })
+    // The desktop dock's padding opens a settings panel that stays open:
+    // switches and steppers run in place and the rows track the settings.
     if (source === "desktopBackground") {
-      actions.push({ label: root.desktopDockBorder ? "Hide border" : "Show border", action: "border" })
-      actions.push({ label: "Background: " + root.dockBackground, action: "background" })
-      actions.push({ label: "Larger icons", action: "larger" })
-      actions.push({ label: "Smaller icons", action: "smaller" })
-      actions.push({ label: "More spacing", action: "moreSpacing" })
-      actions.push({ label: "Less spacing", action: "lessSpacing" })
-      actions.push({ label: "More padding", action: "morePadding" })
-      actions.push({ label: "Less padding", action: "lessPadding" })
+      actions.push({ kind: "toggle", label: "Show on desktop", action: "desktopDock", checked: root.desktopDockEnabled, keep: true })
+      actions.push({ kind: "toggle", label: "Border", action: "border", checked: root.desktopDockBorder, keep: true })
+      actions.push({ kind: "stepper", arrows: true, label: "Background", key: "dockBackground", step: 1,
+        value: root.dockBackground, keep: true })
+      var opacity = root.dockSettingRow("Opacity", "dockOpacity", 0.05)
+      // A theme's background alpha wins over dockOpacity while the
+      // background follows the theme, so the stepper would do nothing.
+      if (root.themeBackground && root.themeAlpha(["desktop-dock-background", "dock-background"], -1) >= 0) {
+        opacity.value = "theme"
+        opacity.canDec = opacity.canInc = false
+      }
+      actions.push(opacity)
+      actions.push(root.dockSettingRow("Icon size", "desktopDockIconSize", 2))
+      actions.push(root.dockSettingRow("Margin", "desktopDockMargin", 2))
+      actions.push(root.dockSettingRow("Spacing", "dockSpacing", 1))
+      actions.push(root.dockSettingRow("Padding", "dockPadding", 1))
+      actions.push({ label: "Reset to defaults", action: "resetDock", keep: true })
     }
     return actions
   }
+
+  function dockSettingRow(label, key, step) {
+    var limit = root.settingLimits[key]
+    var value = root.settingNumber(key)
+    return { kind: "stepper", label: label, key: key, step: step, keep: true,
+      value: key === "dockOpacity" ? Math.round(value * 100) + "%" : String(Math.round(value * 10) / 10),
+      canDec: value > limit.min, canInc: value < limit.max }
+  }
+
+  // Keys the desktop dock's panel edits; Reset to defaults removes them.
+  readonly property var dockLookKeys: ["desktopDockMargin", "desktopDockIconSize", "desktopDockBorder", "dockBackground",
+    "dockOpacity", "dockSpacing", "dockPadding"]
 
   function runContextAction(appId, action) {
     if (action === "pin") root.togglePin(appId)
@@ -1147,19 +1174,26 @@ Item {
     else if (action === "resetIcon") root.applyIcon(appId, "")
     else if (action === "desktopDock") root.setDesktopDock(!root.desktopDockEnabled)
     else if (action === "border") root.updateSettings({ desktopDockBorder: !root.desktopDockBorder })
-    else if (action === "background") {
-      var modes = root.dockBackgroundModes
-      root.updateSettings({ dockBackground: modes[(modes.indexOf(root.dockBackground) + 1) % modes.length] })
+    else if (action === "resetDock") {
+      var cleared = ({})
+      for (var i = 0; i < root.dockLookKeys.length; i++) cleared[root.dockLookKeys[i]] = undefined
+      root.updateSettings(cleared)
     }
-    else if (action === "larger" || action === "smaller") root.stepSetting("desktopDockIconSize", action === "larger" ? 4 : -4)
-    else if (action === "moreSpacing" || action === "lessSpacing") root.stepSetting("dockSpacing", action === "moreSpacing" ? 2 : -2)
-    else if (action === "morePadding" || action === "lessPadding") root.stepSetting("dockPadding", action === "morePadding" ? 2 : -2)
   }
 
+  // Steps a numeric setting, rounded so repeated 0.05 steps stay exact;
+  // dockBackground cycles through its modes in either direction.
   function stepSetting(key, delta) {
-    var limit = root.settingLimits[key]
     var patch = ({})
-    patch[key] = Math.max(limit.min, Math.min(limit.max, root.settingNumber(key) + delta))
+    if (key === "dockBackground") {
+      var modes = root.dockBackgroundModes
+      var count = modes.length
+      patch[key] = modes[((modes.indexOf(root.dockBackground) + Math.round(delta)) % count + count) % count]
+    } else {
+      var limit = root.settingLimits[key]
+      var next = Math.round((root.settingNumber(key) + delta) * 100) / 100
+      patch[key] = Math.max(limit.min, Math.min(limit.max, next))
+    }
     root.updateSettings(patch)
   }
 
@@ -1527,7 +1561,8 @@ Item {
       var window = desktopDocks.instances[i]
       result.push({ screen: window.screen ? window.screen.name : "", visible: window.visible,
         exclusiveZone: window.exclusiveZone, slots: window.dock.slotGeometry(),
-        menu: { appId: window.menuAppId, actions: window.menuActions } })
+        menu: { appId: window.menuAppId, source: window.menuSource, actions: window.menuActions,
+          rows: window.menuActions.map(function(_, index) { return window.menuRow(index) }) } })
     }
     return result
   }
@@ -1552,22 +1587,26 @@ Item {
       implicitHeight: Math.round(dockBody.height + root.desktopDockMargin + root.desktopPopupRoom)
 
       property string menuAppId: ""
-      property var menuActions: []
-      property point menuPoint: Qt.point(0, 0)
+      property string menuSource: ""
+      property real menuX: 0
+      // A binding, so rows that stay open show each change as it lands.
+      readonly property var menuActions: desktopPanel.menuSource
+        ? root.contextActionsFor(desktopPanel.menuAppId, desktopPanel.menuSource) : []
 
       function openMenu(appId, source, at) {
-        var actions = root.contextActionsFor(appId, source)
-        if (actions.length === 0) return
+        if (root.contextActionsFor(appId, source).length === 0) return
         desktopPanel.menuAppId = appId
-        desktopPanel.menuPoint = Qt.point(at.x, dockBody.y)
-        desktopPanel.menuActions = actions
+        desktopPanel.menuX = at.x
+        desktopPanel.menuSource = source
         desktopMenu.currentIndex = 0
       }
 
       function closeMenu() {
         desktopPanel.menuAppId = ""
-        desktopPanel.menuActions = []
+        desktopPanel.menuSource = ""
       }
+
+      function menuRow(index) { return desktopMenu.rowGeometry(index) }
 
       // Only the dock and an open menu take input; the room kept above them
       // for tooltips and menus lets clicks through to the windows below.
@@ -1615,16 +1654,22 @@ Item {
       AppMenu {
         id: desktopMenu
         actions: desktopPanel.menuActions
-        at: desktopPanel.menuPoint
+        // Follows the dock's top edge as margin and icon size change.
+        at: Qt.point(desktopPanel.menuX, dockBody.y)
         above: true
         rowHeight: root.contextRowHeight
         radius: root.radius
         onHovered: function(index) { desktopMenu.currentIndex = index }
         onActivated: function(index) {
-          var action = desktopPanel.menuActions[index].action
+          var entry = desktopPanel.menuActions[index]
+          if (!entry) return
           var appId = desktopPanel.menuAppId
-          desktopPanel.closeMenu()
-          root.runContextAction(appId, action)
+          if (!entry.keep) desktopPanel.closeMenu()
+          root.runContextAction(appId, entry.action)
+        }
+        onStepped: function(index, delta) {
+          var entry = desktopPanel.menuActions[index]
+          if (entry && entry.key) root.stepSetting(entry.key, delta * (entry.step || 1))
         }
         onDismissed: desktopPanel.closeMenu()
       }

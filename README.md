@@ -165,8 +165,15 @@ The choice is saved as `{"desktopDock": true}` in `~/.config/omarchy/omaview.jso
 
 The same file holds the dock's look. Edits apply live, and each key can also be
 read or set with `omarchy-shell shell call turbinebmw.omaview setting 'key=value'`
-(a bare key reads it). Right-clicking the desktop dock's padding offers the
-border, background, icon size, spacing and padding too.
+(a bare key reads it).
+
+Right-clicking the desktop dock's padding opens a settings panel that stays
+open while you adjust it: switches for **Show on desktop** and **Border**,
+**‹ ›** to cycle the **Background**, and **− value +** steppers for
+**Opacity**, **Icon size**, **Margin**, **Spacing** and **Padding** (hold a
+button to repeat). Changes apply and save as you click. **Reset to defaults**
+clears them all, and clicking anywhere else closes the panel. Opacity shows
+**theme** while the theme sets its own background alpha.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -217,8 +224,8 @@ blur show through. The plugin does not change Hyprland configuration itself.
 
 The background keys apply while `dockBackground` in `omaview.json` is
 `"theme"` (the default); `"bar"` and `"app"` ignore them and use `dockOpacity`.
-The border keys always apply. The desktop dock's right-click menu cycles
-**Background: theme / bar / app**.
+The border keys always apply. The desktop dock's settings panel cycles
+**Background** through theme, bar and app.
 
 ## Options
 
