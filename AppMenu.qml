@@ -20,7 +20,9 @@ Item {
   property int rowHeight: Style.space(38)
   property real radius: Style.space(6)
   // With above set, the card opens upward from the point instead of downward.
+  // With alignRight set, the card opens leftward from the point instead of rightward.
   property bool above: false
+  property bool alignRight: false
   property alias card: card
   readonly property bool hasControls: actions.some(function(a) { return a.kind === "toggle" || a.kind === "stepper" })
 
@@ -108,9 +110,9 @@ Item {
 
   Rectangle {
     id: card
-    x: Math.max(Style.space(8), Math.min(menu.at.x, menu.width - width - Style.space(8)))
+    x: Math.max(Style.space(8), Math.min(menu.alignRight ? menu.at.x - width - Style.space(8) : menu.at.x, menu.width - width - Style.space(8)))
     y: Math.max(Style.space(8), Math.min(menu.above ? menu.at.y - height - Style.space(8) : menu.at.y, menu.height - height - Style.space(8)))
-    width: menu.hasControls ? Style.space(250) : Style.space(210)
+    width: menu.hasControls ? Style.space(264) : Style.space(210)
     height: rows.height + Style.space(8)
     radius: menu.radius
     color: Color.menu.background
@@ -208,9 +210,10 @@ Item {
                 }
 
                 Text {
-                  width: Style.space(52)
+                  width: Style.space(66)
                   anchors.verticalCenter: parent.verticalCenter
                   horizontalAlignment: Text.AlignHCenter
+                  textFormat: Text.PlainText
                   text: row.entry.value !== undefined ? String(row.entry.value) : ""
                   elide: Text.ElideRight
                   color: row.textColor

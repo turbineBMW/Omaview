@@ -148,6 +148,7 @@ Item {
       workspace: root.activeWsId, focusedAddress: root.focusedAddress, rounding: root.previewRounding,
       filter: root.filterText, clients: root.clientsByWs, previews: root.previewStatus(), error: root.nativeError,
       dockHintsVisible: root.dockHintsVisible, dockShortcutKeys: root.dockShortcutKeys, dock: root.dockItems,
+      launchingApps: Object.keys(root.launchingApps),
       activeMenu: root.activeMenu, rows: root.rows, gridSlots: root.gridSlotGeometry(), hiddenApps: root.hiddenApps,
       appMenu: { appId: root.contextAppId, actions: root.contextActions,
         x: appMenu.card.x, y: appMenu.card.y, w: appMenu.card.width, rowHeight: root.contextRowHeight },
@@ -190,15 +191,17 @@ Item {
   // ------------------------------------------------------------- settings
 
   // ~/.config/omarchy/omaview.json, all keys optional:
-  //   desktopDock          bool    show the dock on the desktop (false)
-  //   desktopDockMargin    number  gap below the desktop dock, in style units (14)
-  //   desktopDockIconSize  number  desktop dock icon size, in style units (35)
-  //   desktopDockBorder    bool    outline around the desktop dock (true)
-  //   dockBackground       "theme" | "bar" | "app"  color behind both docks ("theme":
-  //                        the theme's [omaview] dock-background, else the bar's)
-  //   dockOpacity          0..1    opacity of that color (0.85)
-  //   dockSpacing          number  gap between dock icons, in style units (6)
-  //   dockPadding          number  space around the dock's icons, in style units (10)
+  //   desktopDock            bool    show the dock on the desktop (false)
+  //   desktopDockPosition    "bottom" | "left" | "right" | "top"  screen edge ("bottom")
+  //   desktopDockVisibility  "always" | "first-app" | "hidden"    auto-hide mode ("always")
+  //   desktopDockMargin      number  gap from the screen edge, in style units (14)
+  //   desktopDockIconSize    number  desktop dock icon size, in style units (35)
+  //   desktopDockBorder      bool    outline around the desktop dock (true)
+  //   dockBackground         "theme" | "bar" | "app"  color behind both docks ("theme":
+  //                          the theme's [omaview] dock-background, else the bar's)
+  //   dockOpacity            0..1    opacity of that color (0.85)
+  //   dockSpacing            number  gap between dock icons, in style units (6)
+  //   dockPadding            number  space around the dock's icons, in style units (10)
   property var settings: ({})
   readonly property var settingLimits: ({
     desktopDockMargin: { fallback: 14, min: 0, max: 200 },
@@ -208,6 +211,11 @@ Item {
     dockPadding: { fallback: 10, min: 0, max: 40 }
   })
   readonly property bool desktopDockEnabled: root.settings.desktopDock === true
+  readonly property var desktopDockPositionModes: ["bottom", "left", "right", "top"]
+  readonly property string desktopDockPosition: root.desktopDockPositionModes.indexOf(root.settings.desktopDockPosition) >= 0 ? root.settings.desktopDockPosition : "bottom"
+  readonly property bool desktopDockVertical: root.desktopDockPosition === "left" || root.desktopDockPosition === "right"
+  readonly property var desktopDockVisibilityModes: ["always", "first-app", "hidden"]
+  readonly property string desktopDockVisibility: root.desktopDockVisibilityModes.indexOf(root.settings.desktopDockVisibility) >= 0 ? root.settings.desktopDockVisibility : "always"
   readonly property real desktopDockMargin: Style.space(root.settingNumber("desktopDockMargin"))
   readonly property real desktopDockIconSize: Style.space(root.settingNumber("desktopDockIconSize"))
   readonly property bool desktopDockBorder: root.settings.desktopDockBorder !== false
@@ -321,13 +329,15 @@ Item {
     var text = String(arg || "").trim()
     var at = text.indexOf("=")
     var key = (at >= 0 ? text.substring(0, at) : text).trim()
-    var known = ["desktopDock", "desktopDockMargin", "desktopDockIconSize", "desktopDockBorder", "dockBackground", "dockOpacity",
-      "dockSpacing", "dockPadding"]
+    var known = ["desktopDock", "desktopDockPosition", "desktopDockVisibility", "desktopDockMargin", "desktopDockIconSize",
+      "desktopDockBorder", "dockBackground", "dockOpacity", "dockSpacing", "dockPadding"]
     if (known.indexOf(key) < 0) return "unknown setting: " + key
     if (at >= 0) {
       var raw = text.substring(at + 1).trim()
       var value
       if (key === "dockBackground") value = root.dockBackgroundModes.indexOf(raw) >= 0 ? raw : "theme"
+      else if (key === "desktopDockPosition") value = root.desktopDockPositionModes.indexOf(raw.toLowerCase()) >= 0 ? raw.toLowerCase() : "bottom"
+      else if (key === "desktopDockVisibility") value = root.desktopDockVisibilityModes.indexOf(raw.toLowerCase()) >= 0 ? raw.toLowerCase() : "always"
       else if (key === "desktopDock" || key === "desktopDockBorder") value = ["on", "true", "1", "yes"].indexOf(raw.toLowerCase()) >= 0
       else {
         value = Number(raw)
@@ -343,7 +353,8 @@ Item {
   }
 
   function effectiveSettings() {
-    return { desktopDock: root.desktopDockEnabled, desktopDockMargin: root.settingNumber("desktopDockMargin"),
+    return { desktopDock: root.desktopDockEnabled, desktopDockPosition: root.desktopDockPosition,
+      desktopDockVisibility: root.desktopDockVisibility, desktopDockMargin: root.settingNumber("desktopDockMargin"),
       desktopDockIconSize: root.settingNumber("desktopDockIconSize"), desktopDockBorder: root.desktopDockBorder,
       dockBackground: root.dockBackground, dockOpacity: root.dockOpacity,
       dockSpacing: root.settingNumber("dockSpacing"), dockPadding: root.settingNumber("dockPadding") }
@@ -639,6 +650,12 @@ Item {
       }
       if (n === "activewindowv2") root.noteFocus(event.data)
       else if (n === "closewindow") root.forgetWindow(event.data)
+      else if (n === "fullscreen") {
+        // Hyprland's window and workspace lists do not follow fullscreen on
+        // their own; keep the desktop dock's auto-hide in sync.
+        Hyprland.refreshWorkspaces()
+        Hyprland.refreshToplevels()
+      }
       if (!root.opened) return
       if (n === "configreloaded") Style.refresh()
       if (n === "omaview" || n === "openwindow" || n === "closewindow" || n === "movewindowv2" || n === "workspacev2"
@@ -668,10 +685,54 @@ Item {
     Hyprland.dispatch(lua)
   }
 
+  property var pendingNoAnimUnsets: []
+
+  function scheduleNoAnimUnset(address) {
+    if (root.pendingNoAnimUnsets.indexOf(address) < 0)
+      root.pendingNoAnimUnsets = root.pendingNoAnimUnsets.concat([address])
+    noAnimUnsetTimer.restart()
+  }
+
+  function flushNoAnimUnsets() {
+    noAnimUnsetTimer.stop()
+    var addresses = root.pendingNoAnimUnsets
+    root.pendingNoAnimUnsets = []
+    for (var i = 0; i < addresses.length; i++)
+      root.dispatch("hl.dsp.window.set_prop({ prop = 'no_anim', value = 'unset', window = 'address:" + addresses[i] + "' })")
+  }
+
+  Component.onDestruction: root.flushNoAnimUnsets()
+
+  Timer {
+    id: noAnimUnsetTimer
+    interval: 400
+    repeat: false
+    onTriggered: root.flushNoAnimUnsets()
+  }
+
   function focusWindow(address, keepOpen) {
     var addr = String(address || "")
     if (!/^0x[0-9a-fA-F]+$/.test(addr)) return
     root.dispatch("hl.dsp.focus({ window = 'address:" + addr + "' })")
+    if (!keepOpen) root.close()
+  }
+
+  // Brings a dock window forward, restoring a minimized window to the focused
+  // monitor's active workspace without animating in and raising floating windows.
+  function bringForwardWindow(win, keepOpen) {
+    if (!win) return
+    var addr = String(win.address || "")
+    if (!/^0x[0-9a-fA-F]+$/.test(addr)) return
+    if (win.minimized) {
+      var monitor = Hyprland.focusedMonitor
+      var ws = monitor && monitor.activeWorkspace ? monitor.activeWorkspace.id : -1
+      if (!(ws >= 1)) return
+      root.dispatch("hl.dsp.window.set_prop({ prop = 'no_anim', value = '1', window = 'address:" + addr + "' })")
+      root.dispatch("hl.dsp.window.move({ workspace = '" + ws + "', window = 'address:" + addr + "' })")
+      root.scheduleNoAnimUnset(addr)
+    }
+    root.dispatch("hl.dsp.focus({ window = 'address:" + addr + "' })")
+    root.dispatch("hl.dsp.window.alter_zorder({ mode = 'top', window = 'address:" + addr + "' })")
     if (!keepOpen) root.close()
   }
 
@@ -1116,6 +1177,15 @@ Item {
   property point contextPoint: Qt.point(0, 0)
   readonly property int contextRowHeight: Style.space(38)
 
+  function dockItemFor(keyOrAppId) {
+    if (!keyOrAppId) return null
+    for (var i = 0; i < root.dockItems.length; i++) {
+      var d = root.dockItems[i]
+      if (d.key === keyOrAppId || (d.appId && d.appId === keyOrAppId)) return d
+    }
+    return null
+  }
+
   // Sources: "launcher" and "hidden" tiles, "dock" icons in the overview,
   // "desktop" icons on the desktop dock, and "background" for the dock's
   // padding. The same actions run from either dock.
@@ -1123,7 +1193,18 @@ Item {
     var actions = []
     if (source === "hidden") {
       actions.push({ label: "Unhide app", action: "unhide" })
-    } else if (appId && source !== "background") {
+    } else if (source === "dock" || source === "desktop") {
+      var dockItem = root.dockItemFor(appId)
+      var entryId = dockItem ? dockItem.appId : (appId && appId.indexOf("class:") !== 0 ? appId : "")
+      var running = !!(dockItem && dockItem.windows.length > 0)
+      if (entryId) {
+        actions.push({ label: root.isPinned(entryId) ? "Unpin from dock" : "Pin to dock", action: "pin" })
+        if (running) actions.push({ label: "New window", action: "newWindow" })
+        actions.push({ label: "Change icon…", action: "icon" })
+        if (root.iconOverrides.indexOf(entryId) >= 0) actions.push({ label: "Reset icon", action: "resetIcon" })
+      }
+      if (running) actions.push({ label: "Quit", action: "quit" })
+    } else if (appId && source !== "background" && source !== "desktopBackground") {
       actions.push({ label: root.isPinned(appId) ? "Unpin from dock" : "Pin to dock", action: "pin" })
       if (source === "launcher") actions.push({ label: "Hide app", action: "hide" })
       actions.push({ label: "Change icon…", action: "icon" })
@@ -1135,6 +1216,10 @@ Item {
     // switches and steppers run in place and the rows track the settings.
     if (source === "desktopBackground") {
       actions.push({ kind: "toggle", label: "Show on desktop", action: "desktopDock", checked: root.desktopDockEnabled, keep: true })
+      actions.push({ kind: "stepper", arrows: true, label: "Position", key: "desktopDockPosition", step: 1,
+        value: root.desktopDockPosition, keep: true })
+      actions.push({ kind: "stepper", arrows: true, label: "Visibility", key: "desktopDockVisibility", step: 1,
+        value: root.desktopDockVisibility, keep: true })
       actions.push({ kind: "toggle", label: "Border", action: "border", checked: root.desktopDockBorder, keep: true })
       actions.push({ kind: "stepper", arrows: true, label: "Background", key: "dockBackground", step: 1,
         value: root.dockBackground, keep: true })
@@ -1164,11 +1249,23 @@ Item {
   }
 
   // Keys the desktop dock's panel edits; Reset to defaults removes them.
-  readonly property var dockLookKeys: ["desktopDockMargin", "desktopDockIconSize", "desktopDockBorder", "dockBackground",
-    "dockOpacity", "dockSpacing", "dockPadding"]
+  readonly property var dockLookKeys: ["desktopDockPosition", "desktopDockVisibility", "desktopDockMargin", "desktopDockIconSize",
+    "desktopDockBorder", "dockBackground", "dockOpacity", "dockSpacing", "dockPadding"]
+
+  function quitDockItem(keyOrAppId) {
+    var dockItem = root.dockItemFor(keyOrAppId)
+    if (!dockItem) return
+    var windows = (dockItem.windows || []).slice()
+    for (var i = 0; i < windows.length; i++) root.closeWindow(windows[i].address)
+  }
 
   function runContextAction(appId, action) {
     if (action === "pin") root.togglePin(appId)
+    else if (action === "newWindow") {
+      var dockItem = root.dockItemFor(appId)
+      if (dockItem) root.activateDockItem(dockItem, true)
+      else if (appId) root.launchApp(appId, appId)
+    } else if (action === "quit") root.quitDockItem(appId)
     else if (action === "hide" || action === "unhide") root.setAppHidden(appId, action === "hide")
     else if (action === "icon") root.beginIconPick(appId)
     else if (action === "resetIcon") root.applyIcon(appId, "")
@@ -1182,13 +1279,19 @@ Item {
   }
 
   // Steps a numeric setting, rounded so repeated 0.05 steps stay exact;
-  // dockBackground cycles through its modes in either direction.
+  // enum settings cycle through their modes in either direction.
   function stepSetting(key, delta) {
     var patch = ({})
-    if (key === "dockBackground") {
-      var modes = root.dockBackgroundModes
-      var count = modes.length
-      patch[key] = modes[((modes.indexOf(root.dockBackground) + Math.round(delta)) % count + count) % count]
+    var enumModes = key === "dockBackground" ? root.dockBackgroundModes
+      : key === "desktopDockPosition" ? root.desktopDockPositionModes
+      : key === "desktopDockVisibility" ? root.desktopDockVisibilityModes
+      : null
+    if (enumModes) {
+      var current = key === "dockBackground" ? root.dockBackground
+        : key === "desktopDockPosition" ? root.desktopDockPosition
+        : root.desktopDockVisibility
+      var count = enumModes.length
+      patch[key] = enumModes[((enumModes.indexOf(current) + Math.round(delta)) % count + count) % count]
     } else {
       var limit = root.settingLimits[key]
       var next = Math.round((root.settingNumber(key) + delta) * 100) / 100
@@ -1373,6 +1476,51 @@ Item {
     // letter as a different app or as a search-editing command.
     return true
   }
+  readonly property string minimizedWorkspace: "special:minimized"
+  readonly property var standInEntries: [
+    { id: "omarchy-terminal", category: "TerminalEmulator" },
+    { id: "omarchy-browser", category: "WebBrowser" }
+  ]
+  property var shellDockPins: []
+  property var launchingApps: ({})
+  readonly property int launchTimeout: 10000
+
+  function noteLaunch(key, currentWindows) {
+    if (!key) return
+    var next = Object.assign({}, root.launchingApps)
+    next[key] = { at: Date.now(), windows: currentWindows || 0 }
+    root.launchingApps = next
+  }
+
+  function settleLaunches() {
+    var keys = Object.keys(root.launchingApps)
+    if (keys.length === 0) return
+    var byKey = ({})
+    for (var i = 0; i < root.dockItems.length; i++) byKey[root.dockItems[i].key] = root.dockItems[i]
+    var next = ({})
+    var changed = false
+    var now = Date.now()
+    for (var j = 0; j < keys.length; j++) {
+      var key = keys[j]
+      var launch = root.launchingApps[key]
+      var item = byKey[key]
+      var count = item ? item.windows.length : 0
+      if (count > launch.windows || now - launch.at > root.launchTimeout) changed = true
+      else next[key] = launch
+    }
+    if (changed) root.launchingApps = next
+  }
+
+  Timer {
+    id: launchSettleTimer
+    interval: 1000
+    repeat: true
+    running: Object.keys(root.launchingApps).length > 0
+    onTriggered: root.settleLaunches()
+  }
+
+  onDockItemsChanged: root.settleLaunches()
+
   readonly property var defaultPinCandidates: [
     "chromium", "firefox", "brave-browser", "com.mitchellh.ghostty", "Alacritty", "kitty", "foot",
     "org.gnome.Nautilus", "nvim", "code", "obsidian", "signal-desktop", "spotify", "1password"
@@ -1380,9 +1528,25 @@ Item {
 
   function defaultPins() {
     var out = []
-    for (var i = 0; i < defaultPinCandidates.length; i++)
-      if (DesktopEntries.byId(defaultPinCandidates[i])) out.push(defaultPinCandidates[i])
+    var source = root.shellDockPins.length > 0 ? root.shellDockPins : root.defaultPinCandidates
+    for (var i = 0; i < source.length; i++)
+      if (DesktopEntries.byId(source[i]) && out.indexOf(source[i]) < 0) out.push(source[i])
     return out
+  }
+
+  FileView {
+    id: shellPinsFile
+    path: root.configHome + "/omarchy/shell.json"
+    printErrors: false
+    onLoaded: {
+      try {
+        var parsed = JSON.parse(text())
+        if (parsed && parsed.dock && Array.isArray(parsed.dock.pinned)) {
+          root.shellDockPins = parsed.dock.pinned.map(function(id) { return String(id || "").trim().replace(/\.desktop$/, "") }).filter(Boolean)
+          if (root.pinnedLoaded && !pinnedFile.loaded && root.shellDockPins.length > 0) root.pinned = root.defaultPins()
+        }
+      } catch (e) { }
+    }
   }
 
   function isPinned(appId) {
@@ -1440,15 +1604,24 @@ Item {
     var toplevels = Hyprland.toplevels ? Hyprland.toplevels.values : []
     for (i = 0; i < toplevels.length; i++) {
       var toplevel = toplevels[i].wayland
-      if (!toplevel || !toplevel.appId || toplevel.parent) continue
+      if (!toplevel || !toplevel.appId) continue
+      var ws = toplevels[i].workspace
+      var minimized = !!ws && String(ws.name || "") === root.minimizedWorkspace
+      // Dialogs belong to their parent unless minimized, since the dock is
+      // the only way back to a minimized window.
+      if (toplevel.parent && !minimized) continue
+      // Skip non-minimized special workspaces (such as the scratchpad).
+      if (!minimized && ws && ws.id < 0) continue
       var cls = String(toplevel.appId)
       var entry = root.entryForClass(cls)
-      var key = entry ? entry.id : "class:" + cls
+      var resolvedId = entry ? root.standInKey(entry.id, entry.categories) : ""
+      var resolvedEntry = resolvedId && (!entry || resolvedId !== entry.id) ? DesktopEntries.byId(resolvedId) : entry
+      var key = resolvedEntry ? resolvedEntry.id : "class:" + cls
       if (seen[key] === undefined) {
         seen[key] = out.length
         out.push({
-          key: key, appId: entry ? entry.id : "", name: entry ? entry.name : cls,
-          icon: entry ? entry.icon : cls, pinned: false, windows: [],
+          key: key, appId: resolvedEntry ? resolvedEntry.id : "", name: resolvedEntry ? resolvedEntry.name : cls,
+          icon: resolvedEntry ? resolvedEntry.icon : cls, pinned: false, windows: [],
           sepBefore: firstRunning && out.length > 0
         })
         firstRunning = false
@@ -1456,18 +1629,37 @@ Item {
       var normalized = root.normalizeAddress(toplevels[i].address)
       var order = root.focusHistory.indexOf(normalized)
       out[seen[key]].windows.push({ address: "0x" + normalized, cls: cls,
+        workspaceId: ws ? ws.id : -1, minimized: minimized,
         focused: toplevel.activated === true, focusOrder: order >= 0 ? order : 1e9 })
     }
     return out
   }
 
+  function iconCandidates(icon) {
+    var id = String(icon || "").trim()
+    if (!id) return []
+    var names = [id]
+    if (id.indexOf("org.omarchy.") === 0) {
+      var suffix = id.slice("org.omarchy.".length)
+      if (suffix && suffix !== "omarchy") names.push(suffix)
+      names.push("omarchy")
+    } else if (id.toLowerCase() === "omarchy" && id !== "omarchy") {
+      names.push("omarchy")
+    }
+    return names
+  }
+
   function iconSource(icon) {
-    if (root.appLibrary) return root.appLibrary.iconSource(icon)
     var value = String(icon || "")
     if (value.indexOf("file://") === 0 || value.indexOf("image://") === 0) return value
     if (value.charAt(0) === "/") return Util.fileUrl(value)
-    var themed = value ? Quickshell.iconPath(value, true) : ""
-    return themed.length > 0 ? themed : Quickshell.iconPath("application-x-executable", true)
+    var candidates = root.iconCandidates(value)
+    if (root.appLibrary) return root.appLibrary.iconSource(candidates.length === 1 ? candidates[0] : candidates)
+    for (var i = 0; i < candidates.length; i++) {
+      var themed = Quickshell.iconPath(candidates[i], true)
+      if (themed.length > 0) return themed
+    }
+    return Quickshell.iconPath("application-x-executable", true)
   }
 
   // Every app icon is decoded once at this size. Qt's pixmap cache is keyed
@@ -1500,9 +1692,73 @@ Item {
   }
   onIconWarmWantedChanged: root.syncIconWarmSources()
 
-  // Window class -> desktop entry. Chromium web apps report a class like
-  // chrome-<host>__<path>-Default that no entry declares, so those are matched
-  // on the host appearing in the entry's command line.
+  // Entries that can claim a terminal app's window or a Chromium web app's
+  // secondary windows (such as compose/meeting windows on the same host).
+  readonly property var terminalEntries: {
+    var values = DesktopEntries.applications.values || []
+    var out = []
+    for (var i = 0; i < values.length; i++) {
+      var entry = values[i]
+      if (entry.runInTerminal || String(entry.execString || "").indexOf("--app-id=") >= 0)
+        out.push({ id: entry.id, execString: entry.execString, command: entry.command, runInTerminal: entry.runInTerminal })
+    }
+    return out
+  }
+
+  readonly property var webAppEntries: {
+    var values = DesktopEntries.applications.values || []
+    var out = []
+    for (var i = 0; i < values.length; i++) {
+      var entry = values[i]
+      if (String(entry.startupClass || "").indexOf("chrome-") === 0)
+        out.push({ id: entry.id, startupClass: entry.startupClass })
+    }
+    return out
+  }
+
+  function claimingEntryId(appId) {
+    var id = String(appId || "")
+    if (!id) return ""
+    var list = root.terminalEntries
+    var flag = "--app-id=" + id
+    for (var i = 0; i < list.length; i++) {
+      var words = String(list[i].execString || "").split(/\s+/)
+      if (words.indexOf(flag) >= 0) return list[i].id
+    }
+    if (id.indexOf("org.omarchy.") !== 0) return ""
+    var command = id.slice("org.omarchy.".length)
+    for (var j = 0; j < list.length; j++) {
+      var program = String((list[j].command || [])[0] || "")
+      if (list[j].runInTerminal && program.slice(program.lastIndexOf("/") + 1) === command) return list[j].id
+    }
+    return ""
+  }
+
+  function webAppEntryId(appId) {
+    var id = String(appId || "")
+    var end = id.indexOf("__")
+    if (id.indexOf("chrome-") !== 0 || end <= "chrome-".length) return ""
+    var host = id.slice(0, end + 2)
+    var list = root.webAppEntries
+    for (var i = 0; i < list.length; i++) {
+      if (String(list[i].startupClass || "").indexOf(host) === 0) return list[i].id
+    }
+    return ""
+  }
+
+  function standInKey(id, categories) {
+    if (!id || root.pinned.indexOf(id) >= 0) return id
+    var cats = categories || []
+    for (var i = 0; i < root.standInEntries.length; i++) {
+      var standIn = root.standInEntries[i]
+      if (id !== standIn.id && root.pinned.indexOf(standIn.id) >= 0 && cats.indexOf(standIn.category) >= 0)
+        return standIn.id
+    }
+    return id
+  }
+
+  // Window class -> desktop entry. Falls back to terminal --app-id / org.omarchy.*
+  // entries and Chromium web apps whose class is chrome-<host>__<path>-Default.
   property var classEntryCache: ({})
   function entryForClass(cls) {
     var key = String(cls || "")
@@ -1510,6 +1766,10 @@ Item {
     if (root.classEntryCache[key] !== undefined) return root.classEntryCache[key]
 
     var found = DesktopEntries.heuristicLookup(key)
+    if (!found) {
+      var claimed = root.claimingEntryId(key) || root.webAppEntryId(key)
+      if (claimed) found = DesktopEntries.byId(claimed)
+    }
     var webapp = /^(?:chrome|chromium|brave|msedge)-(.+?)__/.exec(key)
     if (!found && webapp) {
       var host = webapp[1].toLowerCase()
@@ -1532,14 +1792,19 @@ Item {
     var windows = dockItem.windows || []
     if (windows.length === 0 || forceNew) {
       if (!dockItem.appId) return
+      root.noteLaunch(dockItem.key, windows.length)
       root.close()
       root.launchApp(dockItem.appId, dockItem.name)
       return
     }
     var sorted = windows.slice().sort(function(a, b) { return a.focusOrder - b.focusOrder })
-    // Already on the app's most recent window: step to the next one.
-    var target = sorted[0].focused && sorted.length > 1 ? sorted[1] : sorted[0]
-    root.focusWindow(target.address)
+    // Already on one of the app's windows: cycle to the next one in MRU order.
+    var focusedIndex = -1
+    for (var i = 0; i < sorted.length; i++) {
+      if (sorted[i].focused) { focusedIndex = i; break }
+    }
+    var target = focusedIndex >= 0 && sorted.length > 1 ? sorted[(focusedIndex + 1) % sorted.length] : sorted[0]
+    root.bringForwardWindow(target, false)
   }
 
   function scrollWorkspaces(steps) {
@@ -1550,16 +1815,29 @@ Item {
   // ---------------------------------------------------------- desktop dock
 
   // The desktop dock is the overview's dock drawn smaller on a Top layer at
-  // the bottom of every screen, reserving its own height. Opening the
-  // overview draws its dock over it and scales up from the same size.
+  // any screen edge, reserving space in "always" mode or auto-hiding in
+  // "first-app" / "hidden" modes. Opening the overview scales its dock up out
+  // of a visible bottom desktop dock.
   readonly property real desktopDockScale: root.desktopDockIconSize / Math.max(1, root.dockIcon)
-  readonly property int desktopPopupRoom: root.contextRowHeight * 9 + Style.space(28)
+  readonly property int desktopPopupRoom: root.contextRowHeight * 11 + Style.space(28)
+  readonly property int desktopHorizontalPopupRoom: Style.space(280)
+
+  function desktopDockVisibleAtBottom(screen) {
+    if (!root.desktopDockEnabled || root.desktopDockPosition !== "bottom") return false
+    for (var i = 0; i < desktopDocks.instances.length; i++) {
+      var window = desktopDocks.instances[i]
+      if (window.screen === screen) return window.contentShown
+    }
+    return false
+  }
 
   function desktopDockStatus() {
     var result = []
     for (var i = 0; i < desktopDocks.instances.length; i++) {
       var window = desktopDocks.instances[i]
       result.push({ screen: window.screen ? window.screen.name : "", visible: window.visible,
+        position: window.position, visibility: root.desktopDockVisibility,
+        autohide: window.autohide, tucked: window.tucked, revealed: window.revealed,
         exclusiveZone: window.exclusiveZone, slots: window.dock.slotGeometry(),
         menu: { appId: window.menuAppId, source: window.menuSource, actions: window.menuActions,
           rows: window.menuActions.map(function(_, index) { return window.menuRow(index) }) } })
@@ -1576,19 +1854,101 @@ Item {
       required property var modelData
       property alias dock: desktopDock
       screen: modelData
+      readonly property string position: root.desktopDockPosition
+      readonly property bool vertical: root.desktopDockVertical
+      readonly property var monitor: Hyprland.monitorFor(screen)
+      readonly property var workspace: monitor ? monitor.activeWorkspace : null
+      readonly property int workspaceId: workspace ? workspace.id : -1
+      // The most fullscreen window on the workspace: 1 is maximized, 2 or 3 fullscreen.
+      readonly property int fullscreenMode: currentFullscreenMode()
+
+      function currentFullscreenMode() {
+        var mode = 0
+        var toplevels = Hyprland.toplevels ? Hyprland.toplevels.values : []
+        for (var i = 0; i < toplevels.length; i++) {
+          var toplevel = toplevels[i]
+          if (!toplevel.workspace || toplevel.workspace.id !== workspaceId) continue
+          var ipc = toplevel.lastIpcObject
+          mode = Math.max(mode, ipc && ipc.fullscreen ? ipc.fullscreen : 0)
+        }
+        return mode
+      }
+
+      function covered() {
+        return currentFullscreenMode() >= 2
+      }
+
+      readonly property bool occupied: {
+        var toplevels = Hyprland.toplevels ? Hyprland.toplevels.values : []
+        for (var i = 0; i < toplevels.length; i++) {
+          if (toplevels[i].workspace && toplevels[i].workspace.id === workspaceId) return true
+        }
+        return false
+      }
+      readonly property bool autohide: root.desktopDockVisibility === "hidden" || fullscreenMode === 1
+        || (root.desktopDockVisibility === "first-app" && occupied)
+      property bool revealed: false
+      property bool holdOpen: false
+      readonly property bool menuOpen: desktopPanel.menuSource !== ""
+      readonly property bool tucked: autohide && !(revealed || menuOpen || desktopDock.dragging || holdOpen)
+      readonly property bool shown: root.desktopDockEnabled && root.dockItems.length > 0 && fullscreenMode < 2
+      readonly property bool contentShown: shown && !tucked
+
       visible: root.desktopDockEnabled && root.dockItems.length > 0
       color: "transparent"
       WlrLayershell.namespace: "omarchy-omaview-dock"
       WlrLayershell.layer: WlrLayer.Top
       WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
       exclusionMode: ExclusionMode.Normal
-      exclusiveZone: Math.round(dockBody.height + root.desktopDockMargin)
-      anchors { left: true; right: true; bottom: true }
-      implicitHeight: Math.round(dockBody.height + root.desktopDockMargin + root.desktopPopupRoom)
+      exclusiveZone: root.desktopDockVisibility === "always" && desktopPanel.fullscreenMode === 0
+        ? Math.round((desktopPanel.vertical ? dockBody.width : dockBody.height) + root.desktopDockMargin)
+        : 0
+      anchors {
+        top: desktopPanel.position !== "bottom"
+        bottom: desktopPanel.position !== "top"
+        left: desktopPanel.position !== "right"
+        right: desktopPanel.position !== "left"
+      }
+      implicitWidth: desktopPanel.vertical ? Math.round(dockBody.width + root.desktopDockMargin + root.desktopHorizontalPopupRoom) : 0
+      implicitHeight: desktopPanel.vertical ? 0 : Math.round(dockBody.height + root.desktopDockMargin + root.desktopPopupRoom)
+
+      property string lastPosition: position
+      onPositionChanged: {
+        if (lastPosition !== position) {
+          lastPosition = position
+          holdOpen = true
+          holdTimer.restart()
+        }
+      }
+      onAutohideChanged: desktopPanel.revealed = false
+      onShownChanged: {
+        if (shown) return
+        closeMenu()
+        desktopPanel.revealed = false
+      }
+
+      Timer {
+        id: holdTimer
+        interval: 1000
+        onTriggered: {
+          desktopPanel.holdOpen = false
+          if (desktopPanel.autohide) hideTimer.restart()
+        }
+      }
+
+      Timer {
+        id: hideTimer
+        interval: 150
+        onTriggered: {
+          if (!bodyHover.hovered && !edgeHover.hovered && !desktopPanel.menuOpen && !desktopDock.dragging && !desktopPanel.holdOpen)
+            desktopPanel.revealed = false
+        }
+      }
 
       property string menuAppId: ""
       property string menuSource: ""
       property real menuX: 0
+      property real menuY: 0
       // A binding, so rows that stay open show each change as it lands.
       readonly property var menuActions: desktopPanel.menuSource
         ? root.contextActionsFor(desktopPanel.menuAppId, desktopPanel.menuSource) : []
@@ -1597,6 +1957,7 @@ Item {
         if (root.contextActionsFor(appId, source).length === 0) return
         desktopPanel.menuAppId = appId
         desktopPanel.menuX = at.x
+        desktopPanel.menuY = at.y
         desktopPanel.menuSource = source
         desktopMenu.currentIndex = 0
       }
@@ -1604,15 +1965,39 @@ Item {
       function closeMenu() {
         desktopPanel.menuAppId = ""
         desktopPanel.menuSource = ""
+        if (desktopPanel.autohide) hideTimer.restart()
       }
 
       function menuRow(index) { return desktopMenu.rowGeometry(index) }
 
-      // Only the dock and an open menu take input; the room kept above them
-      // for tooltips and menus lets clicks through to the windows below.
+      // Only the dock, the edge reveal strip (when auto-hiding), and an open
+      // menu take input; the room kept inward for tooltips and menus lets
+      // clicks through to the windows below.
       mask: Region {
-        item: dockBody
+        item: desktopPanel.contentShown ? dockBody : null
+        Region { item: desktopPanel.shown && desktopPanel.autohide ? edgeTrigger : null }
         Region { item: desktopMenu.visible ? desktopMenu.card : null }
+      }
+
+      Item {
+        id: edgeTrigger
+        readonly property int depth: Math.max(Style.space(8), Math.round(root.desktopDockMargin) + Style.space(4))
+        x: desktopPanel.position === "left" ? 0
+          : desktopPanel.position === "right" ? desktopPanel.width - depth
+          : dockBody.x
+        y: desktopPanel.position === "top" ? 0
+          : desktopPanel.position === "bottom" ? desktopPanel.height - depth
+          : dockBody.y
+        width: desktopPanel.vertical ? depth : dockBody.width
+        height: desktopPanel.vertical ? dockBody.height : depth
+
+        HoverHandler {
+          id: edgeHover
+          onHoveredChanged: {
+            if (hovered) desktopPanel.revealed = true
+            else hideTimer.restart()
+          }
+        }
       }
 
       HyprlandFocusGrab {
@@ -1625,16 +2010,74 @@ Item {
         id: dockBody
         width: desktopDock.width * desktopDock.scale
         height: desktopDock.height * desktopDock.scale
-        x: Math.round((parent.width - width) / 2)
-        y: parent.height - height - root.desktopDockMargin
+        readonly property real tuckDistance: (desktopPanel.vertical ? width : height) + root.desktopDockMargin + Style.space(6)
+        readonly property real tuckTarget: desktopPanel.tucked ? tuckDistance : 0
+        property real tuck: 0
+        property int tuckWorkspace: -1
+
+        function placeTuck() {
+          if (desktopPanel.covered()) return
+          tuckMotion.stop()
+          if (desktopPanel.visible && tuckWorkspace === desktopPanel.workspaceId) {
+            tuckMotion.to = tuckTarget
+            tuckMotion.start()
+          } else {
+            tuck = tuckTarget
+          }
+        }
+
+        function catchUpTuck() {
+          if (desktopPanel.covered()) return
+          tuckMotion.stop()
+          tuck = tuckTarget
+        }
+
+        function settleWorkspace() {
+          tuckWorkspace = desktopPanel.workspaceId
+        }
+
+        onTuckTargetChanged: placeTuck()
+        Component.onCompleted: {
+          settleWorkspace()
+          tuck = tuckTarget
+        }
+
+        Connections {
+          target: desktopPanel
+          function onWorkspaceIdChanged() { Qt.callLater(dockBody.settleWorkspace) }
+          function onShownChanged() { dockBody.catchUpTuck() }
+        }
+
+        NumberAnimation {
+          id: tuckMotion
+          target: dockBody
+          property: "tuck"
+          duration: Style.duration(tuckMotion.to > 0 ? 156 : 180)
+          easing.type: Easing.OutCubic
+        }
+
+        x: desktopPanel.position === "left" ? root.desktopDockMargin - tuck
+          : desktopPanel.position === "right" ? parent.width - width - root.desktopDockMargin + tuck
+          : Math.round((parent.width - width) / 2)
+        y: desktopPanel.position === "top" ? root.desktopDockMargin - tuck
+          : desktopPanel.position === "bottom" ? parent.height - height - root.desktopDockMargin + tuck
+          : Math.round((parent.height - height) / 2)
+
+        HoverHandler {
+          id: bodyHover
+          onHoveredChanged: if (!hovered && desktopPanel.autohide) hideTimer.restart()
+        }
 
         Dock {
           id: desktopDock
           transformOrigin: Item.TopLeft
           scale: root.desktopDockScale
+          position: desktopPanel.position
           items: root.dockItems
           pinnedOrder: root.pinned
+          launchingKeys: root.launchingApps
           maxWidth: (desktopPanel.width - root.edge * 2) / root.desktopDockScale
+          maxHeight: (desktopPanel.height - root.edge * 2) / root.desktopDockScale
           iconSize: root.dockIcon
           spacing: root.dockSpacing
           padding: root.dockPadding
@@ -1644,7 +2087,7 @@ Item {
           borderVisible: root.desktopDockBorder
           borderColor: root.desktopDockBorderColor
           onActivated: function(item, forceNew) { root.activateDockItem(item, forceNew) }
-          onContextRequested: function(item, at) { desktopPanel.openMenu(item.appId, item.appId ? "desktop" : "desktopBackground", at) }
+          onContextRequested: function(item, at) { desktopPanel.openMenu(item.appId || item.key, "desktop", at) }
           onBackgroundContextRequested: function(at) { desktopPanel.openMenu("", "desktopBackground", at) }
           onReordered: function(appIds) { root.savePins(appIds) }
           onScrolled: function(steps) { root.scrollWorkspaces(steps) }
@@ -1654,9 +2097,13 @@ Item {
       AppMenu {
         id: desktopMenu
         actions: desktopPanel.menuActions
-        // Follows the dock's top edge as margin and icon size change.
-        at: Qt.point(desktopPanel.menuX, dockBody.y)
-        above: true
+        // Opens inward from whichever edge the dock sits on.
+        at: desktopPanel.position === "top" ? Qt.point(desktopPanel.menuX, dockBody.y + dockBody.height + Style.space(8))
+          : desktopPanel.position === "left" ? Qt.point(dockBody.x + dockBody.width + Style.space(8), desktopPanel.menuY)
+          : desktopPanel.position === "right" ? Qt.point(dockBody.x, desktopPanel.menuY)
+          : Qt.point(desktopPanel.menuX, dockBody.y)
+        above: desktopPanel.position === "bottom"
+        alignRight: desktopPanel.position === "right"
         rowHeight: root.contextRowHeight
         radius: root.radius
         onHovered: function(index) { desktopMenu.currentIndex = index }
@@ -1698,8 +2145,8 @@ Item {
     onVisibleChanged: {
       if (visible) {
         keyCatcher.forceActiveFocus()
-        // Grow out of the desktop dock when there is one to grow from.
-        if (root.desktopDockEnabled) dockEntry.restart()
+        // Grow out of the desktop dock when it is visible along the bottom edge.
+        if (root.desktopDockVisibleAtBottom(panel.screen)) dockEntry.restart()
       } else {
         root.setDockHints(false)
         dockEntry.stop()
@@ -2233,8 +2680,8 @@ Item {
       Dock {
         id: overviewDock
         anchors.bottom: parent.bottom
-        // Sit where the desktop dock sits, so the scale-up starts in place.
-        anchors.bottomMargin: root.desktopDockEnabled ? root.desktopDockMargin : root.edge
+        // Sit where the desktop dock sits when it is on the bottom, so the scale-up starts in place.
+        anchors.bottomMargin: root.desktopDockEnabled && root.desktopDockPosition === "bottom" ? root.desktopDockMargin : root.edge
         anchors.horizontalCenter: parent.horizontalCenter
         transformOrigin: Item.Bottom
         maxWidth: parent.width - root.edge * 2
@@ -2245,12 +2692,13 @@ Item {
         pinnedOrder: root.pinned
         hintsVisible: root.dockHintsVisible
         shortcutKeys: root.dockShortcutKeys
+        launchingKeys: root.launchingApps
         iconSource: root.iconSource
         backgroundColor: root.dockBackgroundColor
         backgroundOpacity: root.dockBackgroundAlpha
         borderColor: root.dockBorderColor
         onActivated: function(item, forceNew) { root.activateDockItem(item, forceNew) }
-        onContextRequested: function(item, at) { root.openAppMenu(item.appId, item.appId ? "dock" : "background", at) }
+        onContextRequested: function(item, at) { root.openAppMenu(item.appId || item.key, "dock", at) }
         onBackgroundContextRequested: function(at) { root.openAppMenu("", "background", at) }
         onReordered: function(appIds) { root.savePins(appIds) }
         onScrolled: function(steps) { root.scrollWorkspaces(steps) }

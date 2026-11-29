@@ -12,12 +12,16 @@ Rectangle {
 
   property var items: []
   property var pinnedOrder: []
+  property string position: "bottom"
+  readonly property bool vertical: position === "left" || position === "right"
   property real maxWidth: 1e9
+  property real maxHeight: 1e9
   property int iconSize: Style.space(44)
   property real spacing: Style.space(6)
   property real padding: Style.space(10)
   property bool hintsVisible: false
   property var shortcutKeys: []
+  property var launchingKeys: ({})
   property var iconSource: null
   property color backgroundColor: Color.bar.background
   property real backgroundOpacity: 0.85
@@ -48,7 +52,7 @@ Rectangle {
   property point dragPoint: Qt.point(0, 0)
   property bool dropValid: false
   property string dropBefore: ""
-  property real dropX: 0
+  property real dropPos: 0
   property real wheelAccumulator: 0
 
   ListModel { id: slots }
@@ -106,23 +110,28 @@ Rectangle {
     dock.dragPoint = point
     dock.dropValid = false
     dock.dropBefore = ""
-    var left = 0, right = 0, found = false, targetFound = false
+    var firstEdge = 0, lastEdge = 0, found = false, targetFound = false
+    var along = dock.vertical ? point.y : point.x
+    var across = dock.vertical ? point.x : point.y
+    var acrossLimit = dock.vertical ? dock.width : dock.height
     for (var i = 0; i < dockIcons.count; i++) {
       var slot = dockIcons.itemAt(i)
       if (!slot || !slot.item.pinned) continue
       var position = slot.mapToItem(dock, 0, 0)
-      if (!found) { left = position.x; found = true }
-      right = position.x + slot.width
-      if (!targetFound && slot.item.key !== dock.pressedItem.key && point.x < position.x + slot.width / 2) {
+      var start = dock.vertical ? position.y : position.x
+      var extent = dock.vertical ? slot.height : slot.width
+      if (!found) { firstEdge = start; found = true }
+      lastEdge = start + extent
+      if (!targetFound && slot.item.key !== dock.pressedItem.key && along < start + extent / 2) {
         dock.dropBefore = slot.item.appId
-        dock.dropX = position.x - dockRow.spacing / 2
+        dock.dropPos = start - dockGrid.spacing / 2
         targetFound = true
       }
     }
-    if (!targetFound) dock.dropX = right + dockRow.spacing / 2
+    if (!targetFound) dock.dropPos = lastEdge + dockGrid.spacing / 2
     var margin = Style.space(8)
-    dock.dropValid = found && point.x >= left - margin && point.x <= right + margin
-      && point.y >= -margin && point.y <= dock.height + margin
+    dock.dropValid = found && along >= firstEdge - margin && along <= lastEdge + margin
+      && across >= -margin && across <= acrossLimit + margin
   }
 
   function finishDrag() {
@@ -143,10 +152,10 @@ Rectangle {
     Qt.callLater(dock.clearDrag)
   }
 
-  // The top and bottom get less padding than the sides; the running dots
-  // already sit in the bottom of each icon's cell.
-  width: Math.min(maxWidth, dockRow.implicitWidth + padding * 2)
-  height: iconSize + Style.space(10) + padding * 1.2
+  // The cross-axis gets less padding than the ends; the running dots already
+  // sit along the screen-edge side of each icon's cell.
+  width: vertical ? iconSize + Style.space(10) + padding * 1.2 : Math.min(maxWidth, dockGrid.implicitWidth + padding * 2)
+  height: vertical ? Math.min(maxHeight, dockGrid.implicitHeight + padding * 2) : iconSize + Style.space(10) + padding * 1.2
   radius: Math.max(Style.cornerRadius, Style.space(12))
   color: Util.alpha(backgroundColor, backgroundOpacity)
   border.width: borderVisible ? 1 : 0
@@ -168,35 +177,52 @@ Rectangle {
     }
   }
 
-  Row {
-    id: dockRow
+  Grid {
+    id: dockGrid
     anchors.centerIn: parent
+    columns: dock.vertical ? 1 : Math.max(1, dockIcons.count)
     spacing: dock.spacing
 
     Repeater {
       id: dockIcons
       model: slots
 
-      delegate: Row {
+      delegate: Grid {
         id: dockSlot
         required property string key
         readonly property var item: dock.itemsByKey[key] || dock.emptyItem
         readonly property string shortcutLetter: dock.letterFor(key)
+        columns: dock.vertical ? 1 : 2
         spacing: dock.spacing
 
-        Rectangle {
+        Item {
           visible: dockSlot.item.sepBefore
-          width: 1
-          height: dock.iconSize * 0.7
-          anchors.verticalCenter: parent.verticalCenter
-          color: Util.alpha(Color.foreground, 0.25)
+          width: dock.vertical ? dockItem.width : 1
+          height: dock.vertical ? 1 : dockItem.height
+
+          Rectangle {
+            anchors.centerIn: parent
+            width: dock.vertical ? dock.iconSize * 0.7 : 1
+            height: dock.vertical ? 1 : dock.iconSize * 0.7
+            color: Util.alpha(Color.foreground, 0.25)
+          }
         }
 
         Item {
           id: dockItem
-          width: dock.iconSize + Style.space(8)
-          height: dock.iconSize + Style.space(10)
+          readonly property bool launching: !!dock.launchingKeys[dockSlot.key]
+          property real pulse: 1
+          width: dock.vertical ? dock.iconSize + Style.space(10) : dock.iconSize + Style.space(8)
+          height: dock.vertical ? dock.iconSize + Style.space(8) : dock.iconSize + Style.space(10)
           opacity: dock.dragging && dock.pressedItem && dock.pressedItem.key === dockSlot.key ? 0.3 : 1
+
+          SequentialAnimation {
+            running: dockItem.launching && !Style.reduceMotion
+            loops: Animation.Infinite
+            onRunningChanged: if (!running) dockItem.pulse = 1
+            NumberAnimation { target: dockItem; property: "pulse"; from: 1; to: 0.65; duration: Style.duration(500); easing.type: Easing.InOutSine }
+            NumberAnimation { target: dockItem; property: "pulse"; to: 1; duration: Style.duration(500); easing.type: Easing.InOutSine }
+          }
 
           Rectangle {
             anchors.fill: parent
@@ -208,28 +234,39 @@ Rectangle {
             id: dockImage
             width: dock.iconSize
             height: dock.iconSize
-            anchors.horizontalCenter: parent.horizontalCenter
-            y: dockMouse.containsMouse ? 0 : Style.space(2)
+            x: dock.position === "left" ? (dockMouse.containsMouse ? Style.space(10) : Style.space(8))
+              : dock.position === "right" ? (dockMouse.containsMouse ? 0 : Style.space(2))
+              : (parent.width - width) / 2
+            y: dock.position === "top" ? (dockMouse.containsMouse ? Style.space(10) : Style.space(8))
+              : dock.position === "bottom" ? (dockMouse.containsMouse ? 0 : Style.space(2))
+              : (parent.height - height) / 2
             scale: dockMouse.containsMouse ? 1.12 : 1.0
+            opacity: dockItem.launching ? dockItem.pulse : 1
             source: dock.iconSource ? dock.iconSource(dockSlot.item.icon) : ""
             sourceSize.width: 128
             sourceSize.height: 128
             asynchronous: true
-            Behavior on scale { NumberAnimation { duration: 110; easing.type: Easing.OutCubic } }
-            Behavior on y { NumberAnimation { duration: 110; easing.type: Easing.OutCubic } }
+            Behavior on scale { NumberAnimation { duration: Style.duration(110); easing.type: Easing.OutCubic } }
+            Behavior on x { NumberAnimation { duration: Style.duration(110); easing.type: Easing.OutCubic } }
+            Behavior on y { NumberAnimation { duration: Style.duration(110); easing.type: Easing.OutCubic } }
           }
 
-          Row {
-            anchors.horizontalCenter: parent.horizontalCenter
-            anchors.bottom: parent.bottom
+          Grid {
+            columns: dock.vertical ? 1 : 3
             spacing: Style.space(3)
+            x: dock.position === "left" ? 0
+              : dock.position === "right" ? parent.width - width
+              : (parent.width - width) / 2
+            y: dock.position === "top" ? 0
+              : dock.position === "bottom" ? parent.height - height
+              : (parent.height - height) / 2
             Repeater {
               model: Math.min(3, dockSlot.item.windows.length)
               delegate: Rectangle {
                 required property int index
-                width: index === 0 ? Style.space(10) : Style.space(4)
-                height: Style.space(4)
-                radius: height / 2
+                width: dock.vertical ? Style.space(4) : (index === 0 ? Style.space(10) : Style.space(4))
+                height: dock.vertical ? (index === 0 ? Style.space(10) : Style.space(4)) : Style.space(4)
+                radius: Math.min(width, height) / 2
                 color: Color.accent
               }
             }
@@ -250,6 +287,7 @@ Rectangle {
 
             Text {
               anchors.centerIn: parent
+              textFormat: Text.PlainText
               text: dockSlot.shortcutLetter
               color: Color.background
               font.family: Style.font.family
@@ -260,9 +298,12 @@ Rectangle {
 
           Rectangle {
             visible: dockMouse.containsMouse && !dock.dragging
-            anchors.bottom: parent.top
-            anchors.bottomMargin: Style.space(12)
-            anchors.horizontalCenter: parent.horizontalCenter
+            x: dock.position === "left" ? parent.width + Style.space(12)
+              : dock.position === "right" ? -width - Style.space(12)
+              : (parent.width - width) / 2
+            y: dock.position === "top" ? parent.height + Style.space(12)
+              : dock.position === "bottom" ? -height - Style.space(12)
+              : (parent.height - height) / 2
             width: tipText.implicitWidth + Style.space(14)
             height: tipText.implicitHeight + Style.space(8)
             radius: height / 2
@@ -273,6 +314,7 @@ Rectangle {
             Text {
               id: tipText
               anchors.centerIn: parent
+              textFormat: Text.PlainText
               text: dockSlot.item.name
               color: Color.tooltip.text
               font.family: Style.font.family
@@ -323,11 +365,11 @@ Rectangle {
 
   Rectangle {
     visible: dock.dragging && dock.dropValid
-    x: dock.dropX - width / 2
-    anchors.verticalCenter: parent.verticalCenter
-    width: Style.space(3)
-    height: dock.iconSize
-    radius: width / 2
+    width: dock.vertical ? dock.iconSize : Style.space(3)
+    height: dock.vertical ? Style.space(3) : dock.iconSize
+    x: dock.vertical ? (parent.width - width) / 2 : dock.dropPos - width / 2
+    y: dock.vertical ? dock.dropPos - height / 2 : (parent.height - height) / 2
+    radius: Math.min(width, height) / 2
     color: Color.accent
     z: 10
   }

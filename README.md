@@ -109,11 +109,14 @@ search. Hiding an app leaves its dock pin and running windows alone.
 
 The dock holds pinned apps followed by anything else that's running.
 
-- **Click** to launch an app or focus its windows; click again to cycle through them.
+- **Click** to launch an app (pulsing its icon while it starts) or focus its
+  windows; click again to cycle through them. Minimized windows parked on
+  `special:minimized` stay in the dock and return to the active workspace when
+  clicked.
 - **Middle-click** to open a new instance.
-- **Right-click** to open a menu with **Pin to dock** or **Unpin from dock** and
-  **Change icon…**. Right-click the dock's padding to show or hide the dock on
-  the desktop.
+- **Right-click** to open a menu with **Pin to dock** or **Unpin from dock**,
+  **New window** and **Quit** (for running apps), and **Change icon…**.
+  Right-click the dock's padding to show or hide the dock on the desktop.
 - **Drag** pinned icons to reorder them. Press Esc or drop outside the pinned
   section to cancel.
 - **Scroll** over the dock to switch workspaces.
@@ -121,7 +124,8 @@ The dock holds pinned apps followed by anything else that's running.
   to switch to that app and close the overview.
 
 Pins are saved in `~/.config/omarchy/omaview-pinned.json`
-(or under `XDG_CONFIG_HOME` if set). Hidden apps are saved alongside pins in
+(or under `XDG_CONFIG_HOME` if set), seeding from Omarchy's `dock.pinned` in
+`shell.json` on first run if present. Hidden apps are saved alongside pins in
 `omaview-hidden.json`. Context menus support arrow keys and Enter; Esc or a
 click outside dismisses them.
 
@@ -148,10 +152,15 @@ change too.
 ### Dock on the desktop
 
 The dock can also stay on the desktop while the overview is closed: a smaller
-copy at the bottom of every screen, above the windows and reserving its own
-height. It launches, focuses and cycles apps, shows running dots and tooltips,
-reorders pins by dragging, switches workspaces on scroll, and has the same
-right-click menu. Opening the overview grows the overview's dock out of it.
+copy along any screen edge, reserving space in `always` mode or auto-hiding in
+`first-app` and `hidden` modes. It launches, focuses, restores minimized
+windows, and cycles apps, shows running dots and tooltips, reorders pins by
+dragging, switches workspaces on scroll, and has the same right-click menu.
+When positioned at the bottom and visible, opening the overview grows the
+overview's dock out of it.
+
+If Omarchy's built-in dock (`omarchy.dock`) is also active, disable it with
+`omarchy plugin disable omarchy.dock` so only Omaview's desktop dock is shown.
 
 It is off by default. Right-click the dock's padding and choose **Show dock on
 desktop**, add the menu entry above, or run:
@@ -169,21 +178,23 @@ read or set with `omarchy-shell shell call turbinebmw.omaview setting 'key=value
 
 Right-clicking the desktop dock's padding opens a settings panel that stays
 open while you adjust it: switches for **Show on desktop** and **Border**,
-**‹ ›** to cycle the **Background**, and **− value +** steppers for
-**Opacity**, **Icon size**, **Margin**, **Spacing** and **Padding** (hold a
-button to repeat). Changes apply and save as you click. **Reset to defaults**
-clears them all, and clicking anywhere else closes the panel. Opacity shows
-**theme** while the theme sets its own background alpha.
+**‹ ›** to cycle **Position**, **Visibility** and **Background**, and
+**− value +** steppers for **Opacity**, **Icon size**, **Margin**, **Spacing**
+and **Padding** (hold a button to repeat). Changes apply and save as you click.
+**Reset to defaults** clears them all, and clicking anywhere else closes the
+panel. Opacity shows **theme** while the theme sets its own background alpha.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
+| `desktopDockPosition` | `"bottom"` | Screen edge for the desktop dock: `"bottom"`, `"left"`, `"right"`, or `"top"` |
+| `desktopDockVisibility` | `"always"` | When the desktop dock stays out: `"always"` (reserves space), `"first-app"` (stays out on empty workspaces, auto-hides once a window opens), or `"hidden"` (auto-hides until the pointer reaches its edge) |
 | `desktopDockMargin` | `14` | Gap between the desktop dock and the screen edge, in style units |
 | `desktopDockIconSize` | `35` | Icon size on the desktop, in style units (the overview uses 44); the overview dock scales up from it |
 | `desktopDockBorder` | `true` | Outline around the desktop dock |
 | `dockBackground` | `"theme"` | Color behind both docks: `"theme"` uses the theme's `[omaview]` `dock-background` (below) and falls back to the bar's color, `"bar"` always uses the bar's, `"app"` the theme's base app background |
 | `dockOpacity` | `0.85` | Opacity of that color, 0 to 1 |
 | `dockSpacing` | `6` | Gap between icons, in style units |
-| `dockPadding` | `10` | Space between the icons and the dock's edge, in style units; the top and bottom get 60% of it |
+| `dockPadding` | `10` | Space between the icons and the dock's edge, in style units; the cross-axis gets 60% of it |
 
 Spacing and padding are set at the overview's size and shared by both docks,
 so the desktop dock shows them scaled by its icon size and the overview's dock
