@@ -1,5 +1,6 @@
 import Quickshell
 import Quickshell.Io
+import Quickshell.Services.UPower
 import Quickshell.Wayland
 import Quickshell.Hyprland
 import QtQuick
@@ -150,7 +151,8 @@ Item {
       dockHintsVisible: root.dockHintsVisible, dockShortcutKeys: root.dockShortcutKeys, dock: root.dockItems,
       launchingApps: Object.keys(root.launchingApps),
       activeMenu: root.activeMenu, rows: root.rows, gridSlots: root.gridSlotGeometry(), hiddenApps: root.hiddenApps,
-      appMenu: { appId: root.contextAppId, actions: root.contextActions,
+      appMenu: { appId: root.contextAppId, source: root.contextSource, actions: root.contextActions,
+        rows: root.contextActions.map(function(_, index) { return appMenu.rowGeometry(index) }),
         x: appMenu.card.x, y: appMenu.card.y, w: appMenu.card.width, rowHeight: root.contextRowHeight },
       dockSlots: overviewDock.slotGeometry(), dockDragging: overviewDock.dragging, dockDropValid: overviewDock.dropValid,
       dockScale: overviewDock.scale, dockWidth: overviewDock.width * overviewDock.scale, dockFitScale: overviewDock.fitScale,
@@ -192,6 +194,9 @@ Item {
   // ------------------------------------------------------------- settings
 
   // ~/.config/omarchy/omaview.json, all keys optional:
+  //   overviewBackground     "transparent" | "solid" | "auto"  backdrop & dock mode
+  //                          ("transparent"; "auto" goes solid in power-saver)
+  //   overviewOpacity        0..1    backdrop tint opacity when transparent (0.65)
   //   desktopDock            bool    show the dock on the desktop (false)
   //   desktopDockPosition    "bottom" | "left" | "right" | "top"  screen edge ("bottom")
   //   desktopDockVisibility  "always" | "first-app" | "hidden"    auto-hide mode ("always")
@@ -205,12 +210,17 @@ Item {
   //   dockPadding            number  space around the dock's icons, in style units (10)
   property var settings: ({})
   readonly property var settingLimits: ({
+    overviewOpacity: { fallback: 0.65, min: 0, max: 1 },
     desktopDockMargin: { fallback: 14, min: 0, max: 200 },
     desktopDockIconSize: { fallback: 35, min: 16, max: 96 },
     dockOpacity: { fallback: 0.85, min: 0, max: 1 },
     dockSpacing: { fallback: 6, min: 0, max: 40 },
     dockPadding: { fallback: 10, min: 0, max: 40 }
   })
+  readonly property var overviewBackgroundModes: ["transparent", "solid", "auto"]
+  readonly property string overviewBackground: root.overviewBackgroundModes.indexOf(root.settings.overviewBackground) >= 0 ? root.settings.overviewBackground : "transparent"
+  readonly property bool powerSaverActive: PowerProfiles.profile === PowerProfile.PowerSaver
+  readonly property real overviewOpacity: root.settingNumber("overviewOpacity")
   readonly property bool desktopDockEnabled: root.settings.desktopDock === true
   readonly property var desktopDockPositionModes: ["bottom", "left", "right", "top"]
   readonly property string desktopDockPosition: root.desktopDockPositionModes.indexOf(root.settings.desktopDockPosition) >= 0 ? root.settings.desktopDockPosition : "bottom"
@@ -226,16 +236,16 @@ Item {
   readonly property real dockSpacing: Style.space(root.settingNumber("dockSpacing"))
   readonly property real dockPadding: Style.space(root.settingNumber("dockPadding"))
 
-  // Themes override the dock's colors through an [omaview] section of the
-  // shell's theme values: a theme ships themes/<name>/shell.omaview.toml and
-  // omarchy-theme-set folds it into the staged shell.toml, or the user puts
-  // the section in ~/.config/omarchy/shell.toml. Keys, each with an -alpha
-  // companion: dock-background, dock-border, desktop-dock-background,
-  // desktop-dock-border (the desktop keys fall back to the dock ones).
-  // Values are hex colors, palette roles (background, foreground, accent,
-  // muted, urgent) or another shell.toml key. The background keys apply while
-  // omaview.json's dockBackground is "theme" (its default); the border keys
-  // always apply.
+  // Themes override the overview and dock colors through an [omaview] section
+  // of the shell's theme values: a theme ships themes/<name>/shell.omaview.toml
+  // and omarchy-theme-set folds it into the staged shell.toml, or the user puts
+  // the section in ~/.config/omarchy/shell.toml. Keys: overview-background
+  // (falls back to menu.background), plus dock-background, dock-border,
+  // desktop-dock-background and desktop-dock-border, each with an -alpha
+  // companion (the desktop keys fall back to the dock ones). Values are hex
+  // colors, palette roles (background, foreground, accent, muted, urgent) or
+  // another shell.toml key. The dock background keys apply while omaview.json's
+  // dockBackground is "theme" (its default); the border keys always apply.
   function themeColor(keys, fallback) {
     var values = Color.shellValues
     for (var i = 0; i < keys.length; i++) {
@@ -254,13 +264,51 @@ Item {
     return fallback
   }
 
+  readonly property bool solidBackground: root.overviewBackground === "solid"
+    || (root.overviewBackground === "auto" && root.powerSaverActive)
+  readonly property color overviewBackgroundColor: {
+    var themed = root.themeColor(["overview-background"], Color.menu.background)
+    return themed !== null ? themed : Color.menu.background
+  }
+  readonly property real overviewBackgroundAlpha: root.solidBackground ? 1 : root.overviewOpacity
+
   readonly property color settingBackgroundColor: root.dockBackground === "app" ? Color.background : Color.bar.background
   readonly property bool themeBackground: root.dockBackground === "theme"
+
+  // The bar's look from shell.json's bar.background: "opaque", "glassy" or
+  // "none" (clear), read the way the bar reads it. A dock whose color comes
+  // from the bar takes the bar's alpha as drawn: [bar] background-alpha when
+  // opaque, capped at 0.35 when glassy (Bar.qml's glassBackground). A clear
+  // bar has no alpha worth copying, so the dock keeps dockOpacity then.
+  property string barLook: "none"
+  readonly property real barGlassAlpha: 0.35
+  readonly property real barAlpha: root.barLook === "opaque" ? Color.bar.background.a
+    : (root.barLook === "glassy" ? Math.min(Color.bar.background.a, root.barGlassAlpha) : -1)
+  readonly property bool followsBarAlpha: root.barAlpha >= 0
+  // Alpha for a dock background: a theme's -alpha key while dockBackground is
+  // "theme", then the bar's alpha whenever the color is the bar's, then
+  // dockOpacity.
+  function dockAlpha(keys) {
+    if (root.solidBackground) return 1
+    var themed = root.themeBackground ? root.themeAlpha(keys, -1) : -1
+    if (themed >= 0) return themed
+    var barColored = root.dockBackground === "bar" || (root.themeBackground && root.themeColor(keys, Color.background) === null)
+    return barColored && root.followsBarAlpha ? root.barAlpha : root.dockOpacity
+  }
+  // True while the dock's alpha comes from the theme or the bar rather than
+  // dockOpacity, so the settings panel's Opacity stepper would do nothing.
+  function dockAlphaSource(keys) {
+    if (root.solidBackground) return "solid"
+    if (root.themeBackground && root.themeAlpha(keys, -1) >= 0) return "theme"
+    var barColored = root.dockBackground === "bar" || (root.themeBackground && root.themeColor(keys, Color.background) === null)
+    return barColored && root.followsBarAlpha ? "bar" : ""
+  }
+
   readonly property color dockBackgroundColor: {
     var themed = root.themeBackground ? root.themeColor(["dock-background"], Color.background) : null
     return themed !== null ? themed : (root.themeBackground ? Color.bar.background : root.settingBackgroundColor)
   }
-  readonly property real dockBackgroundAlpha: root.themeBackground ? root.themeAlpha(["dock-background"], root.dockOpacity) : root.dockOpacity
+  readonly property real dockBackgroundAlpha: root.dockAlpha(["dock-background"])
   readonly property color dockBorderColor: {
     var themed = root.themeColor(["dock-border"], Color.foreground)
     return Util.alpha(themed !== null ? themed : Color.foreground, root.themeAlpha(["dock-border"], 0.18))
@@ -269,8 +317,7 @@ Item {
     var themed = root.themeBackground ? root.themeColor(["desktop-dock-background", "dock-background"], Color.background) : null
     return themed !== null ? themed : (root.themeBackground ? Color.bar.background : root.settingBackgroundColor)
   }
-  readonly property real desktopDockBackgroundAlpha: root.themeBackground
-    ? root.themeAlpha(["desktop-dock-background", "dock-background"], root.dockOpacity) : root.dockOpacity
+  readonly property real desktopDockBackgroundAlpha: root.dockAlpha(["desktop-dock-background", "dock-background"])
   readonly property color desktopDockBorderColor: {
     var themed = root.themeColor(["desktop-dock-border", "dock-border"], Color.foreground)
     return Util.alpha(themed !== null ? themed : Color.foreground, root.themeAlpha(["desktop-dock-border", "dock-border"], 0.18))
@@ -280,7 +327,10 @@ Item {
     var out = ({})
     var values = Color.shellValues
     for (var key in values) if (key.indexOf("omaview.") === 0) out[key] = values[key]
-    return { keys: out, dockBackground: String(root.dockBackgroundColor), dockBackgroundAlpha: root.dockBackgroundAlpha,
+    return { keys: out, powerSaver: root.powerSaverActive, solidBackground: root.solidBackground,
+      barLook: root.barLook, barAlpha: root.barAlpha,
+      overviewBackground: String(root.overviewBackgroundColor), overviewBackgroundAlpha: root.overviewBackgroundAlpha,
+      dockBackground: String(root.dockBackgroundColor), dockBackgroundAlpha: root.dockBackgroundAlpha,
       dockBorder: String(root.dockBorderColor), desktopDockBackground: String(root.desktopDockBackgroundColor),
       desktopDockBackgroundAlpha: root.desktopDockBackgroundAlpha, desktopDockBorder: String(root.desktopDockBorderColor) }
   }
@@ -330,13 +380,14 @@ Item {
     var text = String(arg || "").trim()
     var at = text.indexOf("=")
     var key = (at >= 0 ? text.substring(0, at) : text).trim()
-    var known = ["desktopDock", "desktopDockPosition", "desktopDockVisibility", "desktopDockMargin", "desktopDockIconSize",
-      "desktopDockBorder", "dockBackground", "dockOpacity", "dockSpacing", "dockPadding"]
+    var known = ["overviewBackground", "overviewOpacity", "desktopDock", "desktopDockPosition", "desktopDockVisibility",
+      "desktopDockMargin", "desktopDockIconSize", "desktopDockBorder", "dockBackground", "dockOpacity", "dockSpacing", "dockPadding"]
     if (known.indexOf(key) < 0) return "unknown setting: " + key
     if (at >= 0) {
       var raw = text.substring(at + 1).trim()
       var value
-      if (key === "dockBackground") value = root.dockBackgroundModes.indexOf(raw) >= 0 ? raw : "theme"
+      if (key === "overviewBackground") value = root.overviewBackgroundModes.indexOf(raw.toLowerCase()) >= 0 ? raw.toLowerCase() : "transparent"
+      else if (key === "dockBackground") value = root.dockBackgroundModes.indexOf(raw) >= 0 ? raw : "theme"
       else if (key === "desktopDockPosition") value = root.desktopDockPositionModes.indexOf(raw.toLowerCase()) >= 0 ? raw.toLowerCase() : "bottom"
       else if (key === "desktopDockVisibility") value = root.desktopDockVisibilityModes.indexOf(raw.toLowerCase()) >= 0 ? raw.toLowerCase() : "always"
       else if (key === "desktopDock" || key === "desktopDockBorder") value = ["on", "true", "1", "yes"].indexOf(raw.toLowerCase()) >= 0
@@ -354,7 +405,8 @@ Item {
   }
 
   function effectiveSettings() {
-    return { desktopDock: root.desktopDockEnabled, desktopDockPosition: root.desktopDockPosition,
+    return { overviewBackground: root.overviewBackground, overviewOpacity: root.overviewOpacity,
+      desktopDock: root.desktopDockEnabled, desktopDockPosition: root.desktopDockPosition,
       desktopDockVisibility: root.desktopDockVisibility, desktopDockMargin: root.settingNumber("desktopDockMargin"),
       desktopDockIconSize: root.settingNumber("desktopDockIconSize"), desktopDockBorder: root.desktopDockBorder,
       dockBackground: root.dockBackground, dockOpacity: root.dockOpacity,
@@ -1173,7 +1225,10 @@ Item {
   }
 
   property string contextAppId: ""
-  property var contextActions: []
+  property string contextSource: ""
+  readonly property var contextActions: root.contextSource
+    ? root.contextActionsFor(root.contextAppId === "__background" ? "" : root.contextAppId, root.contextSource)
+    : []
   property int contextIndex: 0
   property point contextPoint: Qt.point(0, 0)
   readonly property int contextRowHeight: Style.space(38)
@@ -1188,8 +1243,8 @@ Item {
   }
 
   // Sources: "launcher" and "hidden" tiles, "dock" icons in the overview,
-  // "desktop" icons on the desktop dock, and "background" for the dock's
-  // padding. The same actions run from either dock.
+  // "desktop" icons on the desktop dock, "background" and "desktopBackground"
+  // for the dock's padding, and "overviewBackground" for empty overview space.
   function contextActionsFor(appId, source) {
     var actions = []
     if (source === "hidden") {
@@ -1205,7 +1260,7 @@ Item {
         if (root.iconOverrides.indexOf(entryId) >= 0) actions.push({ label: "Reset icon", action: "resetIcon" })
       }
       if (running) actions.push({ label: "Quit", action: "quit" })
-    } else if (appId && source !== "background" && source !== "desktopBackground") {
+    } else if (appId && source !== "background" && source !== "desktopBackground" && source !== "overviewBackground") {
       actions.push({ label: root.isPinned(appId) ? "Unpin from dock" : "Pin to dock", action: "pin" })
       if (source === "launcher") actions.push({ label: "Hide app", action: "hide" })
       actions.push({ label: "Change icon…", action: "icon" })
@@ -1213,6 +1268,17 @@ Item {
     }
     if (source === "background")
       actions.push({ label: root.desktopDockEnabled ? "Hide dock from desktop" : "Show dock on desktop", action: "desktopDock" })
+    if (source === "overviewBackground") {
+      actions.push({ kind: "stepper", arrows: true, label: "Background", key: "overviewBackground", step: 1,
+        value: root.overviewBackground, keep: true })
+      var overviewOpacityRow = root.dockSettingRow("Opacity", "overviewOpacity", 0.05)
+      if (root.solidBackground) {
+        overviewOpacityRow.value = "solid"
+        overviewOpacityRow.canDec = overviewOpacityRow.canInc = false
+      }
+      actions.push(overviewOpacityRow)
+      actions.push({ label: "Reset to defaults", action: "resetOverview", keep: true })
+    }
     // The desktop dock's padding opens a settings panel that stays open:
     // switches and steppers run in place and the rows track the settings.
     if (source === "desktopBackground") {
@@ -1225,10 +1291,11 @@ Item {
       actions.push({ kind: "stepper", arrows: true, label: "Background", key: "dockBackground", step: 1,
         value: root.dockBackground, keep: true })
       var opacity = root.dockSettingRow("Opacity", "dockOpacity", 0.05)
-      // A theme's background alpha wins over dockOpacity while the
-      // background follows the theme, so the stepper would do nothing.
-      if (root.themeBackground && root.themeAlpha(["desktop-dock-background", "dock-background"], -1) >= 0) {
-        opacity.value = "theme"
+      // A solid background, a theme's background alpha or the bar's alpha
+      // wins over dockOpacity, so the stepper would do nothing.
+      var alphaSource = root.dockAlphaSource(["desktop-dock-background", "dock-background"])
+      if (alphaSource !== "") {
+        opacity.value = alphaSource
         opacity.canDec = opacity.canInc = false
       }
       actions.push(opacity)
@@ -1244,12 +1311,14 @@ Item {
   function dockSettingRow(label, key, step) {
     var limit = root.settingLimits[key]
     var value = root.settingNumber(key)
+    var percent = key === "dockOpacity" || key === "overviewOpacity"
     return { kind: "stepper", label: label, key: key, step: step, keep: true,
-      value: key === "dockOpacity" ? Math.round(value * 100) + "%" : String(Math.round(value * 10) / 10),
+      value: percent ? Math.round(value * 100) + "%" : String(Math.round(value * 10) / 10),
       canDec: value > limit.min, canInc: value < limit.max }
   }
 
-  // Keys the desktop dock's panel edits; Reset to defaults removes them.
+  // Keys each settings panel edits; Reset to defaults removes them.
+  readonly property var overviewLookKeys: ["overviewBackground", "overviewOpacity"]
   readonly property var dockLookKeys: ["desktopDockPosition", "desktopDockVisibility", "desktopDockMargin", "desktopDockIconSize",
     "desktopDockBorder", "dockBackground", "dockOpacity", "dockSpacing", "dockPadding"]
 
@@ -1272,7 +1341,11 @@ Item {
     else if (action === "resetIcon") root.applyIcon(appId, "")
     else if (action === "desktopDock") root.setDesktopDock(!root.desktopDockEnabled)
     else if (action === "border") root.updateSettings({ desktopDockBorder: !root.desktopDockBorder })
-    else if (action === "resetDock") {
+    else if (action === "resetOverview") {
+      var clearedOverview = ({})
+      for (var j = 0; j < root.overviewLookKeys.length; j++) clearedOverview[root.overviewLookKeys[j]] = undefined
+      root.updateSettings(clearedOverview)
+    } else if (action === "resetDock") {
       var cleared = ({})
       for (var i = 0; i < root.dockLookKeys.length; i++) cleared[root.dockLookKeys[i]] = undefined
       root.updateSettings(cleared)
@@ -1283,12 +1356,14 @@ Item {
   // enum settings cycle through their modes in either direction.
   function stepSetting(key, delta) {
     var patch = ({})
-    var enumModes = key === "dockBackground" ? root.dockBackgroundModes
+    var enumModes = key === "overviewBackground" ? root.overviewBackgroundModes
+      : key === "dockBackground" ? root.dockBackgroundModes
       : key === "desktopDockPosition" ? root.desktopDockPositionModes
       : key === "desktopDockVisibility" ? root.desktopDockVisibilityModes
       : null
     if (enumModes) {
-      var current = key === "dockBackground" ? root.dockBackground
+      var current = key === "overviewBackground" ? root.overviewBackground
+        : key === "dockBackground" ? root.dockBackground
         : key === "desktopDockPosition" ? root.desktopDockPosition
         : root.desktopDockVisibility
       var count = enumModes.length
@@ -1302,26 +1377,26 @@ Item {
   }
 
   function closeAppMenu() {
+    root.contextSource = ""
     root.contextAppId = ""
-    root.contextActions = []
   }
 
   function openAppMenu(appId, source, point) {
-    var actions = root.contextActionsFor(appId, source)
-    if (actions.length === 0) return
+    if (root.contextActionsFor(appId, source).length === 0) return
     root.contextPoint = point
     root.contextIndex = 0
-    root.contextActions = actions
     root.contextAppId = appId || "__background"
+    root.contextSource = source
     keyCatcher.forceActiveFocus()
   }
 
   function activateAppMenu(index) {
     if (index < 0 || index >= root.contextActions.length) return
+    var entry = root.contextActions[index]
     var appId = root.contextAppId === "__background" ? "" : root.contextAppId
-    var action = root.contextActions[index].action
-    root.closeAppMenu()
-    root.runContextAction(appId, action)
+    if (!entry.keep) root.closeAppMenu()
+    if (entry.kind === "stepper" && entry.arrows && entry.key) root.stepSetting(entry.key, entry.step || 1)
+    else if (entry.action) root.runContextAction(appId, entry.action)
   }
 
   function gridSlotGeometry() {
@@ -1539,9 +1614,15 @@ Item {
     id: shellPinsFile
     path: root.configHome + "/omarchy/shell.json"
     printErrors: false
+    // Watched for the bar's look, which `omarchy bar background` rewrites.
+    watchChanges: true
+    onFileChanged: reload()
     onLoaded: {
       try {
         var parsed = JSON.parse(text())
+        var bar = parsed && parsed.bar ? parsed.bar : ({})
+        var look = bar.background || (bar.transparent === false ? "opaque" : "none")
+        root.barLook = ["opaque", "glassy", "none"].indexOf(look) >= 0 ? look : "none"
         if (parsed && parsed.dock && Array.isArray(parsed.dock.pinned)) {
           root.shellDockPins = parsed.dock.pinned.map(function(id) { return String(id || "").trim().replace(/\.desktop$/, "") }).filter(Boolean)
           if (root.pinnedLoaded && !pinnedFile.loaded && root.shellDockPins.length > 0) root.pinned = root.defaultPins()
@@ -1822,7 +1903,7 @@ Item {
   readonly property real dockMaxFraction: 0.85
   readonly property real desktopDockScale: root.desktopDockIconSize / Math.max(1, root.dockIcon)
   readonly property int desktopPopupRoom: root.contextRowHeight * 11 + Style.space(28)
-  readonly property int desktopHorizontalPopupRoom: Style.space(280)
+  readonly property int desktopHorizontalPopupRoom: Style.space(296)
 
   function desktopDockVisibleAtBottom(screen) {
     if (!root.desktopDockEnabled || root.desktopDockPosition !== "bottom") return false
@@ -1851,7 +1932,7 @@ Item {
         autohide: window.autohide, tucked: window.tucked, revealed: window.revealed,
         exclusiveZone: window.exclusiveZone, width: window.dock.width * window.dock.scale,
         height: window.dock.height * window.dock.scale, fitScale: window.dock.fitScale,
-        slots: window.dock.slotGeometry(),
+        slots: window.dock.slotGeometry(), tooltip: window.dock.tooltipGeometry(),
         menu: { appId: window.menuAppId, source: window.menuSource, actions: window.menuActions,
           rows: window.menuActions.map(function(_, index) { return window.menuRow(index) }) } })
     }
@@ -2021,6 +2102,10 @@ Item {
 
       Item {
         id: dockBody
+        // Hide the desktop copy while the overview covers this screen so a
+        // translucent overview never shows a second dock behind it, while
+        // keeping the layer's exclusiveZone intact so windows do not shift.
+        opacity: panel.visible && panel.screen === desktopPanel.screen ? 0 : 1
         width: desktopDock.width * desktopDock.scale
         height: desktopDock.height * desktopDock.scale
         readonly property real tuckDistance: (desktopPanel.vertical ? width : height) + root.desktopDockMargin + Style.space(6)
@@ -2206,31 +2291,23 @@ Item {
       return Math.round(Math.max(Style.space(60), Math.min(root.stripH, fit)))
     }
 
-    // Backdrop: the wallpaper under a heavy tint, so the live desktop never
-    // shows through behind the zoomed-out workspaces.
+    // Backdrop: either solid theme background or a translucent tint that lets
+    // Hyprland's layer-rule blur show through (see docs/omaview-blur.lua).
     Rectangle {
+      id: overviewBackdrop
       anchors.fill: parent
-      color: Color.menu.background
-    }
-
-    Image {
-      anchors.fill: parent
-      source: root.wallpaper
-      fillMode: Image.PreserveAspectCrop
-      asynchronous: true
-      sourceSize.width: 480
-      smooth: true
-      opacity: 0.35
-    }
-
-    Rectangle {
-      anchors.fill: parent
-      color: Util.alpha(Color.menu.background, 0.62)
+      color: Util.alpha(root.overviewBackgroundColor, root.overviewBackgroundAlpha)
     }
 
     MouseArea {
       anchors.fill: parent
-      onClicked: root.close()
+      acceptedButtons: Qt.LeftButton | Qt.RightButton
+      onClicked: function(mouse) {
+        if (mouse.button === Qt.RightButton)
+          root.openAppMenu("", "overviewBackground", mapToItem(keyCatcher, mouse.x, mouse.y))
+        else
+          root.close()
+      }
     }
 
     Item {
@@ -2251,6 +2328,12 @@ Item {
           else if (event.key === Qt.Key_Up || event.key === Qt.Key_Down) {
             var delta = event.key === Qt.Key_Up ? -1 : 1
             root.contextIndex = (root.contextIndex + delta + root.contextActions.length) % root.contextActions.length
+          } else if (event.key === Qt.Key_Left || event.key === Qt.Key_Right) {
+            var currentEntry = root.contextActions[root.contextIndex]
+            var stepDir = event.key === Qt.Key_Left ? -1 : 1
+            if (currentEntry && currentEntry.kind === "stepper" && currentEntry.key
+                && (stepDir < 0 ? currentEntry.canDec !== false : currentEntry.canInc !== false))
+              root.stepSetting(currentEntry.key, stepDir * (currentEntry.step || 1))
           } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) root.activateAppMenu(root.contextIndex)
           event.accepted = true
           return
@@ -2741,6 +2824,10 @@ Item {
         radius: root.radius
         onHovered: function(index) { root.contextIndex = index }
         onActivated: function(index) { root.activateAppMenu(index) }
+        onStepped: function(index, delta) {
+          var entry = root.contextActions[index]
+          if (entry && entry.key) root.stepSetting(entry.key, delta * (entry.step || 1))
+        }
         onDismissed: root.closeAppMenu()
       }
     }

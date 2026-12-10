@@ -104,6 +104,20 @@ Rectangle {
     return result
   }
 
+  function tooltipGeometry() {
+    for (var i = 0; i < dockIcons.count; i++) {
+      var slot = dockIcons.itemAt(i)
+      if (!slot || !slot.tooltip || !slot.tooltip.visible) continue
+      var topLeft = slot.tooltip.mapToItem(null, 0, 0)
+      var bottomRight = slot.tooltip.mapToItem(null, slot.tooltip.width, slot.tooltip.height)
+      return { key: slot.item.key, text: slot.item.name,
+               x: topLeft.x, y: topLeft.y,
+               w: bottomRight.x - topLeft.x, h: bottomRight.y - topLeft.y,
+               fontSize: slot.tooltip.fontSize }
+    }
+    return null
+  }
+
   function updateDrag(point) {
     if (!dock.pressedItem || dock.dragCanceled) return
     dock.dragging = true
@@ -220,6 +234,8 @@ Rectangle {
         required property string key
         readonly property var item: dock.itemsByKey[key] || dock.emptyItem
         readonly property string shortcutLetter: dock.letterFor(key)
+        readonly property alias tooltip: dockTooltip
+        z: dockMouse.containsMouse ? 5 : 0
         columns: dock.vertical || !dockSlot.item.sepBefore ? 1 : 2
         spacing: dockSlot.item.sepBefore ? dock.effectiveSpacing : 0
 
@@ -325,14 +341,25 @@ Rectangle {
           }
 
           Rectangle {
-            visible: dockMouse.containsMouse && !dock.dragging
-            x: dock.position === "left" ? parent.width + Style.space(12)
-              : dock.position === "right" ? -width - Style.space(12)
+            id: dockTooltip
+            // Counter-scale against dock.scale so desktop hover labels stay at a
+            // normal readable size regardless of how small or large the dock is.
+            readonly property real invScale: 1 / Math.max(0.01, dock.scale)
+            readonly property real edgeOffset: dock.effectivePadding * 0.6 + Style.space(8) * invScale
+            readonly property int fontSize: tipText.font.pixelSize
+            visible: dockMouse.containsMouse && !dock.dragging && dockSlot.item.name !== ""
+            scale: invScale
+            transformOrigin: dock.position === "left" ? Item.Left
+              : dock.position === "right" ? Item.Right
+              : dock.position === "top" ? Item.Top
+              : Item.Bottom
+            x: dock.position === "left" ? parent.width + edgeOffset
+              : dock.position === "right" ? -width - edgeOffset
               : (parent.width - width) / 2
-            y: dock.position === "top" ? parent.height + Style.space(12)
-              : dock.position === "bottom" ? -height - Style.space(12)
+            y: dock.position === "top" ? parent.height + edgeOffset
+              : dock.position === "bottom" ? -height - edgeOffset
               : (parent.height - height) / 2
-            width: tipText.implicitWidth + Style.space(14)
+            width: tipText.implicitWidth + Style.space(16)
             height: tipText.implicitHeight + Style.space(8)
             radius: height / 2
             color: Color.tooltip.background
@@ -346,7 +373,7 @@ Rectangle {
               text: dockSlot.item.name
               color: Color.tooltip.text
               font.family: Style.font.family
-              font.pixelSize: Style.font.caption
+              font.pixelSize: Style.font.body
             }
           }
 
