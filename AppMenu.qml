@@ -112,7 +112,7 @@ Item {
     id: card
     x: Math.max(Style.space(8), Math.min(menu.alignRight ? menu.at.x - width - Style.space(8) : menu.at.x, menu.width - width - Style.space(8)))
     y: Math.max(Style.space(8), Math.min(menu.above ? menu.at.y - height - Style.space(8) : menu.at.y, menu.height - height - Style.space(8)))
-    width: menu.hasControls ? Style.space(264) : Style.space(210)
+    width: menu.hasControls ? Style.space(280) : Style.space(210)
     height: rows.height + Style.space(8)
     radius: menu.radius
     color: Color.menu.background
@@ -210,7 +210,7 @@ Item {
                 }
 
                 Text {
-                  width: Style.space(66)
+                  width: Style.space(82)
                   anchors.verticalCenter: parent.verticalCenter
                   horizontalAlignment: Text.AlignHCenter
                   textFormat: Text.PlainText

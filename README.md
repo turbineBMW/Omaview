@@ -182,17 +182,20 @@ open while you adjust it: switches for **Show on desktop** and **Border**,
 **− value +** steppers for **Opacity**, **Icon size**, **Margin**, **Spacing**
 and **Padding** (hold a button to repeat). Changes apply and save as you click.
 **Reset to defaults** clears them all, and clicking anywhere else closes the
-panel. Opacity shows **theme** while the theme sets its own background alpha.
+panel. Opacity shows **solid** while the overview background is set to solid,
+and **theme** while the theme sets its own background alpha.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
+| `overviewBackground` | `"transparent"` | Shared background mode for the overview and both docks: `"transparent"` (uses `overviewOpacity` and `dockOpacity`, letting Hyprland's blur show through), `"solid"` (opaque theme background for the overview and docks), or `"auto"` (solid while `power-profiles-daemon` is in `power-saver`, transparent otherwise) |
+| `overviewOpacity` | `0.65` | Opacity of the overview backdrop while `overviewBackground` is `"transparent"`, 0 to 1 |
 | `desktopDockPosition` | `"bottom"` | Screen edge for the desktop dock: `"bottom"`, `"left"`, `"right"`, or `"top"` |
 | `desktopDockVisibility` | `"always"` | When the desktop dock stays out: `"always"` (reserves space), `"first-app"` (stays out on empty workspaces, auto-hides once a window opens), or `"hidden"` (auto-hides until the pointer reaches its edge) |
 | `desktopDockMargin` | `14` | Gap between the desktop dock and the screen edge, in style units |
 | `desktopDockIconSize` | `35` | Icon size on the desktop, in style units (the overview uses 44); the overview dock scales up from it |
 | `desktopDockBorder` | `true` | Outline around the desktop dock |
 | `dockBackground` | `"theme"` | Color behind both docks: `"theme"` uses the theme's `[omaview]` `dock-background` (below) and falls back to the bar's color, `"bar"` always uses the bar's, `"app"` the theme's base app background |
-| `dockOpacity` | `0.85` | Opacity of that color, 0 to 1 |
+| `dockOpacity` | `0.85` | Opacity of both docks while `overviewBackground` is `"transparent"`, 0 to 1 (layered on top of the backdrop in the overview); ignored while a theme `-alpha` key or the bar's own transparency applies (see below) |
 | `dockSpacing` | `6` | Gap between icons, in style units |
 | `dockPadding` | `10` | Space between the icons and the dock's edge, in style units; the cross-axis gets 60% of it |
 
@@ -212,7 +215,8 @@ overrides every theme live.
 
 ```toml
 [omaview]
-dock-background       = "#21222c"   # hex, a palette role (background, foreground, accent, muted, urgent), or another shell.toml key
+overview-background   = "background" # optional overview backdrop color; falls back to menu.background
+dock-background       = "#21222c"    # hex, a palette role (background, foreground, accent, muted, urgent), or another shell.toml key
 dock-background-alpha = 0.9
 dock-border           = "accent"
 dock-border-alpha     = 0.3
@@ -223,20 +227,40 @@ desktop-dock-border           = "foreground"
 desktop-dock-border-alpha     = 0.18
 ```
 
-### Glass blur behind the desktop dock
-
-Hyprland can blur what sits behind the desktop dock, like Omarchy's Glassy
-bar. Copy [docs/omaview-blur.lua](docs/omaview-blur.lua) to
-`~/.config/hypr/omaview-blur.lua`, add `require("hypr.omaview-blur")` to
-`~/.config/hypr/hyprland.lua`, and run `hyprctl reload`. The rule matches the
-dock's layer namespace `omarchy-omaview-dock` and blurs only the dock's own
-pixels, so lower `dockOpacity` or a theme's `dock-background-alpha` to let the
-blur show through. The plugin does not change Hyprland configuration itself.
-
-The background keys apply while `dockBackground` in `omaview.json` is
-`"theme"` (the default); `"bar"` and `"app"` ignore them and use `dockOpacity`.
+The dock background keys apply while `dockBackground` in `omaview.json` is
+`"theme"` (the default); `"bar"` and `"app"` ignore them. Whenever a dock takes
+the bar's color (`"bar"`, or `"theme"` with no `dock-background` key) it also
+takes the bar's transparency as drawn: the theme's `[bar]` `background-alpha`
+while the bar is opaque, capped at 0.35 while it is glassy, as the bar caps
+itself. A clear bar, `"app"` and a theme color without an `-alpha` key use
+`dockOpacity`.
 The border keys always apply. The desktop dock's settings panel cycles
 **Background** through theme, bar and app.
+
+### Overview background and glass blur
+
+Right-click empty space in the overview to open its stay-open background panel:
+cycle **Background** between **transparent**, **solid**, and **auto**, step
+**Opacity** with **−** / **+** while transparent (or use the Left/Right arrow
+keys), and use **Reset to defaults** to clear the overview settings. Both docks
+follow the same mode: **solid** makes the overview and docks opaque, **auto**
+switches them to opaque while `power-profiles-daemon` is in `power-saver` and
+back to transparent otherwise, and **transparent** uses `overviewOpacity` for
+the backdrop and layers `dockOpacity` on top of it for the overview dock (hiding
+the desktop copy behind the overview so it never ghosts through). The same keys
+(`overviewBackground` and `overviewOpacity`) live in
+`~/.config/omarchy/omaview.json` and can be read or set with
+`omarchy-shell shell call turbinebmw.omaview setting 'key=value'`.
+
+Hyprland can blur what sits behind both Omaview and its desktop dock, like
+Omarchy's Glassy bar. Copy [docs/omaview-blur.lua](docs/omaview-blur.lua) to
+`~/.config/hypr/omaview-blur.lua`, add `require("hypr.omaview-blur")` to
+`~/.config/hypr/hyprland.lua`, and run `hyprctl reload`. The rules match the
+overview layer namespace `omarchy-omaview` (blurring the wallpaper with
+`xray = true` when `overviewBackground` is `"transparent"`) and the dock's
+layer namespace `omarchy-omaview-dock` (blurring only the dock's own pixels, so
+lower `dockOpacity` or a theme's `dock-background-alpha` to let the blur show
+through). The plugin does not change Hyprland configuration itself.
 
 ## Options
 

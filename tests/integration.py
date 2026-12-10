@@ -754,6 +754,29 @@ try:
     wait_for(lambda: not desktop_menu()["source"])
     print("PASS: the desktop dock's settings panel stays open, steps each value in place and resets to defaults", flush=True)
 
+    # Desktop dock hover labels stay at a normal font size and do not shrink
+    # with the dock's scale.
+    def hover_first_slot():
+        here = dock_layer()
+        first = observed()["desktopDocks"][0]["slots"][0]
+        pointer_move(here["x"] + first["x"] + first["w"] / 2, here["y"] + first["y"] + first["h"] / 2)
+        wait_for(lambda: observed()["desktopDocks"][0]["tooltip"] is not None
+                 and observed()["desktopDocks"][0]["tooltip"]["key"] == first["key"])
+        return observed()["desktopDocks"][0]["tooltip"]
+
+    tip_default = hover_first_slot()
+    assert tip_default["fontSize"] >= 12, tip_default
+    assert ipc("setting", "desktopDockIconSize=18") == "18"
+    wait_for(lambda: observed()["desktopDocks"][0]["slots"][0]["w"] < desktop["slots"][0]["w"] * 0.7)
+    pointer_move(640, 200)
+    wait_for(lambda: observed()["desktopDocks"][0]["tooltip"] is None)
+    tip_small = hover_first_slot()
+    assert abs(tip_small["w"] - tip_default["w"]) < 1 and abs(tip_small["h"] - tip_default["h"]) < 1, (tip_default, tip_small)
+    assert tip_small["y"] + tip_small["h"] < observed()["desktopDocks"][0]["slots"][0]["y"], tip_small
+    assert ipc("setting", "desktopDockIconSize=35") == "35"
+    wait_for(lambda: abs(observed()["desktopDocks"][0]["slots"][0]["w"] - desktop["slots"][0]["w"]) < 1)
+    print("PASS: desktop dock hover tooltips stay at normal font size regardless of dock scale", flush=True)
+
     # Ported Omarchy dock behaviors: edge positions, auto-hide visibility modes,
     # minimized window restoration, and running app context menu (New window / Quit).
     assert ipc("setting", "desktopDockPosition=left") == '"left"'
@@ -835,7 +858,8 @@ try:
     assert saved["desktopDockMargin"] == 30 and saved["desktopDockIconSize"] == 50
     assert saved["desktopDockBorder"] is False and saved["dockBackground"] == "app" and saved["dockOpacity"] == 1
     assert saved["dockSpacing"] == 20 and saved["dockPadding"] == 0
-    assert observed()["settings"] == {"desktopDock": True, "desktopDockPosition": "bottom",
+    assert observed()["settings"] == {"overviewBackground": "transparent", "overviewOpacity": 0.65,
+                                      "desktopDock": True, "desktopDockPosition": "bottom",
                                       "desktopDockVisibility": "always", "desktopDockMargin": 30,
                                       "desktopDockIconSize": 50, "desktopDockBorder": False, "dockBackground": "app",
                                       "dockOpacity": 1, "dockSpacing": 20, "dockPadding": 0}
@@ -845,6 +869,72 @@ try:
     settings_file.write_text(json.dumps({"desktopDock": True}) + "\n")
     wait_for(lambda: observed()["settings"]["desktopDockMargin"] == 14 and observed()["settings"]["desktopDockIconSize"] == 35)
     print("PASS: dock margin, icon size, spacing, padding, border and background settings apply live and persist", flush=True)
+
+    # Right-clicking empty overview space opens a stay-open background panel
+    # (transparent/solid + opacity + reset), and transparent mode lets the
+    # underlying pixels show through instead of drawing an opaque wallpaper blur.
+    def overview_menu():
+        return observed()["appMenu"]
+
+    def overview_menu_press(label, part):
+        menu = overview_menu()
+        index = next(i for i, row in enumerate(menu["actions"]) if row["label"] == label)
+        pt = menu["rows"][index][part]
+        click({"x": pt["x"] - 1, "y": pt["y"] - 1, "w": 2, "h": 2})
+
+    def overview_row(label):
+        return next(row for row in overview_menu()["actions"] if row["label"] == label)
+
+    sample_x, sample_y = 20, 420
+    behind = next((c for c in compositor()["clients"]
+                   if c["workspace"]["id"] == 1 and c["at"][0] <= sample_x < c["at"][0] + c["size"][0]
+                   and c["at"][1] <= sample_y < c["at"][1] + c["size"][1]), None)
+    behind_color = bytes.fromhex(colors[behind["class"].removeprefix("omaview-test-")]) if behind else wallpaper_color
+    solid_color = bytes.fromhex("101315")
+
+    click({"x": 19, "y": 549, "w": 2, "h": 2}, 273)
+    wait_for(lambda: overview_menu()["source"] == "overviewBackground")
+    assert [a["label"] for a in overview_menu()["actions"]] == ["Background", "Opacity", "Reset to defaults"]
+    assert overview_row("Background")["value"] == "transparent" and overview_row("Opacity")["value"] == "65%"
+    overview_menu_press("Opacity", "dec")
+    wait_for(lambda: observed()["settings"]["overviewOpacity"] == 0.6 and overview_row("Opacity")["value"] == "60%")
+    assert ipc("setting", "overviewOpacity=0") == "0"
+    wait_for(lambda: observed()["theme"]["overviewBackgroundAlpha"] == 0)
+    time.sleep(.15)
+    assert close_color(screenshot_pixel(sample_x, sample_y), behind_color), "Transparent overview at 0% opacity must not draw an opaque backdrop"
+    overview_menu_press("Background", "inc")
+    wait_for(lambda: observed()["settings"]["overviewBackground"] == "solid"
+             and observed()["theme"]["dockBackgroundAlpha"] == 1
+             and observed()["theme"]["desktopDockBackgroundAlpha"] == 1
+             and overview_row("Background")["value"] == "solid"
+             and overview_row("Opacity")["value"] == "solid"
+             and not overview_row("Opacity")["canDec"] and not overview_row("Opacity")["canInc"])
+    time.sleep(.15)
+    assert close_color(screenshot_pixel(sample_x, sample_y), solid_color), "Solid overview background must be opaque theme color"
+    wait_for(lambda: saved_settings() == {"desktopDock": True, "overviewOpacity": 0, "overviewBackground": "solid"})
+    overview_menu_press("Background", "inc")
+    wait_for(lambda: observed()["settings"]["overviewBackground"] == "auto"
+             and overview_row("Background")["value"] == "auto"
+             and observed()["theme"]["solidBackground"] == observed()["theme"]["powerSaver"])
+    auto_solid = observed()["theme"]["powerSaver"]
+    assert observed()["theme"]["overviewBackgroundAlpha"] == (1 if auto_solid else 0)
+    assert observed()["theme"]["dockBackgroundAlpha"] == (1 if auto_solid else 0.85)
+    assert observed()["theme"]["desktopDockBackgroundAlpha"] == (1 if auto_solid else 0.85)
+    overview_menu_press("Reset to defaults", "row")
+    wait_for(lambda: observed()["settings"]["overviewBackground"] == "transparent"
+             and observed()["settings"]["overviewOpacity"] == 0.65
+             and observed()["theme"]["dockBackgroundAlpha"] == 0.85
+             and observed()["theme"]["desktopDockBackgroundAlpha"] == 0.85
+             and overview_menu()["source"] == "overviewBackground")
+    wait_for(lambda: saved_settings() == {"desktopDock": True})
+    run("wtype", "-k", "Escape")
+    wait_for(lambda: not overview_menu()["source"] and observed()["opened"])
+    assert ipc("setting", "overviewBackground=bogus") == '"transparent"'
+    assert ipc("setting", "overviewOpacity=2") == "1"
+    wait_for(lambda: (saved_settings() or {}).get("overviewOpacity") == 1)
+    settings_file.write_text(json.dumps({"desktopDock": True}) + "\n")
+    wait_for(lambda: observed()["settings"]["overviewOpacity"] == 0.65)
+    print("PASS: overview background toggles between transparent and solid with live opacity, pixels, and reset", flush=True)
     assert ipc("desktopDock", "off") == "off"
     wait_for(lambda: not observed()["desktopDocks"] and dock_layer() is None)
     wait_for(lambda: saved_settings() == {"desktopDock": False})
