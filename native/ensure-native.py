@@ -17,7 +17,10 @@ import subprocess
 import sys
 
 
-PLUGIN_VERSION = "1.1.4"
+PLUGIN_VERSION = "1.2.0"
+# Versions the shell can keep using until the session ends. 1.1.4 only lacks
+# incremental geometry, for which the shell falls back to full snapshots.
+COMPATIBLE_VERSIONS = (PLUGIN_VERSION, "1.1.4")
 BUILD_RECIPE = "omaview-native-v2"
 PACKAGES = (
     "hyprland",
@@ -179,7 +182,7 @@ def native_loaded(hyprctl: str, environment: dict[str, str]) -> bool:
     ]
     if not versions:
         return False
-    if versions[0] != PLUGIN_VERSION:
+    if versions[0] not in COMPATIBLE_VERSIONS:
         raise RestartRequired("An older native companion is still loaded. Log out and back in to finish updating Omaview.")
     return True
 

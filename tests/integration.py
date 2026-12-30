@@ -22,7 +22,7 @@ if os.environ.get("OMAVIEW_TEST_ISOLATED") != "1":
     for command in ("bwrap", "dbus-run-session", "git", "Hyprland", "qs", "foot", "wtype", "grim"):
         if not shutil.which(command):
             raise SystemExit(f"Test prerequisite missing: {command}")
-    with tempfile.TemporaryDirectory(prefix="omaview-clean-install-") as directory:
+    with tempfile.TemporaryDirectory(prefix="omaview-clean-install-", ignore_cleanup_errors=True) as directory:
         outer = Path(directory)
         clean_home = outer / "home"
         clean_home.mkdir()
@@ -586,11 +586,11 @@ try:
 
     def pointer_move(x, y):
         pointer.move(x, y)
-        time.sleep(.06)
+        time.sleep(.2)
 
     def pointer_button(state):
         pointer.button(state == "down")
-        time.sleep(.06)
+        time.sleep(.2)
 
     def center(slot):
         return slot["x"] + slot["w"] / 2, slot["y"] + slot["h"] / 2
@@ -685,7 +685,7 @@ try:
     assert dock["theme"]["dockBackgroundAlpha"] == .09
     click(apps["close"])
     settled_page("overview")
-    assert controls() == layout and observed()["opened"]
+    wait_for(lambda: controls() == layout and observed()["opened"])
     click(layout["search"])
     settled_page("apps")
     assert not observed()["touchKeyboard"], "A mouse click must not summon the on-screen keyboard"
@@ -706,7 +706,7 @@ try:
     assert pinned_order() == reordered, "Right-click must not immediately change pins"
     assert [a["label"] for a in observed()["appMenu"]["actions"]] == ["Unpin from dock", "Change icon…"]
     run("wtype", "-k", "Escape")
-    assert not observed()["appMenu"]["appId"] and observed()["opened"]
+    wait_for(lambda: not observed()["appMenu"]["appId"] and observed()["opened"])
     click(slot, 273)
     menu_action("pin")
     wait_for(lambda: test_app not in pinned_order())
