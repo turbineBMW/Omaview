@@ -4,7 +4,12 @@ See the [README](README.md) for installation and controls.
 
 ## Native companion
 
-`native/omaview.cpp` is a small Hyprland plugin loaded on the first open. The
+`native/omaview.cpp` is a small Hyprland plugin. 1.5 seconds after startup the
+shell runs the launcher with `--load-only`, which loads a cached build or exits
+with 3 when one has to be compiled; a notification then offers to rebuild
+(`rebuildNative` over IPC). Exit code 4 means only a new session can load it:
+an older companion is loaded, or the installed headers are newer than the
+running Hyprland. Opening builds when needed and reports any error. The
 isolated launcher `native/ensure-native.py` compiles it against installed headers
 and caches the binary under `~/.cache/omaview/<Hyprland ABI>/<build-input hash>/`.
 It needs Python, `g++`, `pkg-config`, `hyprctl`, and the development headers
@@ -22,8 +27,8 @@ Hyprland ABI, build recipe, compiler and Python binaries, pkg-config binary and
 metadata, package versions, and exact compiler flags. A manifest binds that
 identity to the final artifact hash and is checked on every reuse. The ABI guard
 also rejects mismatched headers. An incompatible Hyprland upgrade can require
-updating this companion; an ordinary compatible rebuild happens automatically
-on the next session's first open. A load failure produces a notification and
+updating this companion; an ordinary compatible rebuild is offered
+in the next session. A load failure produces a notification and
 leaves the overview closed.
 
 The plugin uses event listeners and a custom state query, without replacing
@@ -31,9 +36,20 @@ Hyprland functions or modifying its layout. It routes keyboard input only while
 Omaview's nonexclusive layer is mapped. Lock screens, exclusive layers and seat
 grabs retain Hyprland's normal handling.
 
+The QML view sends `/omaview-state` directly to Hyprland's command socket
+once per snapshot. Events in the same event loop turn share one request.
+Events arriving during a request queue one follow-up. For diagnostics,
 `hyprctl omaview-state` reads clients, monitors, workspaces and the active window
-in a single compositor turn. `omaview>>geometry` events indicate changed layout
-coordinates. The QML view reads those observations and sends normal dispatches.
+in a single compositor turn.
+
+The companion compares numeric goal rectangles on each render of the output
+hosting the overview. It emits `omaview>>rects:` with a JSON array of changed
+`[address, x, y, width, height]` rows in compositor coordinates. Changes to
+window membership, order or workspace and oversized batches use
+`omaview>>geometry` to request a full snapshot. Unknown addresses and updates
+overlapping a pending query also trigger a fresh snapshot. The `status`
+response counts full queries and incremental updates in `updates.snapshots`
+and `updates.patches` for the current open.
 Window capture stops while the overview is closed.
 
 Hyprland 0.56.2 and later normally skip capture frames for windows entirely outside their
@@ -43,11 +59,27 @@ and `no_screen_share` rules still apply. This uses internal capture interfaces
 as well as event listeners, so matching compositor headers remain required.
 
 After an update that changes the native companion, restart the Hyprland session
-to load the new version. The loader reports an old loaded companion instead of
-silently continuing with it.
+to load the new version. Version 1.1.4 can remain loaded until logout using
+full snapshots. Version 1.2.0 adds incremental geometry. The loader rejects
+other versions.
 
 For details, alternatives, source references and limitations, see
 [NATIVE-OVERVIEW.md](NATIVE-OVERVIEW.md).
+
+## Opening benchmark
+
+Run `OMAVIEW_BENCHMARK=1 python3 -B tests/integration.py` for a separate
+nested session with six test windows. It waits for background preparation,
+prints the first open, then measures 15 warm opens and exits. The regular
+integration run opens immediately to exercise the cold build path.
+
+The `status` response includes `timing.panelReadyMs` when the panel becomes
+visible and `timing.firstFrameMs` when Qt signals its first frame swap.
+`timing.previewsReadyMs` records the first time all currently capturing
+windows have content. It stays at -1 on an empty workspace with no visible
+captures. The benchmark checks for live content on every reopen.
+All three measure from entry into `open()` and read -1 until reached.
+They exclude keybinding delivery and display scanout.
 
 ## Integration checks
 
@@ -89,7 +121,7 @@ pointer-driven pin reordering, cancellation, launcher/dock context menus,
 hiding and unhiding apps, search exclusion, changing an icon through a stand-in
 file chooser portal with the clone and reset of a system desktop entry, the
 desktop dock's layer, reserved height, pointer activation while the overview is
-closed and the dock's scale-up on open, and persistence across shell restarts.
+closed, the overview's dock staying on the All apps page, and persistence across shell restarts.
 Workspace animation checks sample intermediate positions in both directions
 and reverse a transition while Hyprland's active workspace changes immediately.
 Pixel checks verify rounded and square window/wallpaper corners after a config
@@ -108,13 +140,23 @@ Focus, layout and workspace changes take effect immediately; closing the view
 only hides it. Geometry notifications come from the native companion, without
 shell polling or changes to individual keybindings.
 
-Scrolling workspaces slide vertically with a 220 ms ease-out animation.
+Scrolling workspaces slide vertically with a 180 ms ease-out animation.
+Window geometry changes animate over 140 ms. When successive updates on a
+workspace arrive less than 50 ms apart, the next animation takes 32 ms.
+`workspaceMotion.frames` and `workspaceMotion.maxGapMs` count Qt frame swaps
+and the longest gap between them during the most recent slide.
 Reversing direction mid-transition continues from the current position.
 The layout mode is chosen when the overview opens and stays fixed until it closes.
 
-Every window intersecting the overview viewport gets a live preview, including
-scrolling columns outside the desktop monitor. Fully clipped previews stop
-capturing, as do all previews when the overview closes.
+The grid uses the screen dimensions even while the layer is unmapped so
+Qt can keep the visible tiles between opens. The dock keeps its slots and
+follows window changes through Quickshell events while closed. Wallpaper,
+theme and menu condition checks refresh after the first frame.
+
+Capture starts after Qt processes the initial layout. Every window intersecting
+the overview viewport gets a live preview, including scrolling columns outside
+the desktop monitor. Fully clipped previews stop capturing and drawing.
+All capture stops when the overview closes.
 
 Window previews and wallpapers follow Hyprland's `decoration:rounding`, scaled
 to their size. Their content is clipped to those corners in both layouts.

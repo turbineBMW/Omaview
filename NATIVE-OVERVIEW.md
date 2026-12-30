@@ -52,7 +52,7 @@ flowchart LR
   O[Overview clicks and Ctrl navigation] --> D[Normal Hyprland dispatches]
   D --> H
   H --> E[Focus/workspace events and native geometry notifications]
-  E --> S[One consistent compositor snapshot]
+  E --> S[Compositor snapshot or changed window rectangles]
   S --> V[Quickshell previews]
   K[Typing] --> N[Native keyboard surface routing]
   N --> Q[Overview search and menus]
@@ -69,9 +69,10 @@ receiving keyboard input. The companion uses that distinction:
    keys, guess targets, wrap commands, or maintain an action history.
 4. Focus and workspace events drive the shell observer. For geometry, which
    lacks a standard IPC event, a render listener compares actual layout goal
-   coordinates at most once per 16 ms, only while the overview is mapped. It
-   emits a notification only when those coordinates change. It neither forces
-   frames nor starts a polling process.
+   coordinates on each render of the monitor hosting the mapped overview.
+   It sends changed rectangles directly when membership and ordering are
+   stable. Larger updates and structural changes request a fresh snapshot.
+   The listener runs without forcing frames or starting a polling process.
 5. `hyprctl omaview-state` invokes Hyprland's own JSON serializers in a single
    compositor turn. QML displays the reported focus and positions.
 6. Closing unmaps the layer. Hyprland restores keyboard input to its current

@@ -55,11 +55,62 @@ Item {
 
   property bool iconsRefreshed: false
 
+  // Milliseconds since open(), including any cold native bootstrap.
+  property double openStarted: 0
+  property int panelReadyMs: -1
+  property int firstFrameMs: -1
+  property bool capturesReady: false
+  property int previewsReadyMs: -1
+
+  function checkPreviews() {
+    if (!panel.visible || root.previewsReadyMs >= 0) return
+    var previews = root.previewStatus()
+    var count = 0
+    for (var i = 0; i < previews.length; i++) {
+      if (!previews[i].capturing) continue
+      if (!previews[i].hasContent) return
+      count++
+    }
+    if (count) root.previewsReadyMs = Date.now() - root.openStarted
+  }
+
+  function startCaptures() {
+    if (panel.visible) root.capturesReady = true
+  }
+
+  function refreshAfterOpen() {
+    if (!panel.visible) return
+    Style.refresh()
+    wallpaperProc.running = true
+    root.evaluateGuards()
+  }
+
+  Connections {
+    target: root.opened && root.firstFrameMs < 0 ? panel.contentItem.Window.window : null
+    // Let Qt submit the initial layout before screencopy negotiates buffers.
+    function onAfterAnimating() { Qt.callLater(root.startCaptures) }
+    function onFrameSwapped() {
+      if (panel.visible && root.firstFrameMs < 0) {
+        root.firstFrameMs = Date.now() - root.openStarted
+        root.startCaptures()
+        Qt.callLater(root.refreshAfterOpen)
+      }
+    }
+  }
+
   function open(payloadJson) {
+    root.openStarted = Date.now()
+    root.snapshotCount = 0
+    root.patchCount = 0
+    root.panelReadyMs = -1
+    root.firstFrameMs = -1
+    root.capturesReady = false
+    root.previewsReadyMs = -1
     var payload = ({})
     try { payload = JSON.parse(payloadJson || "{}") } catch (e) { payload = ({}) }
 
     root.layoutOverride = String(payload.layout || "")
+    root.allApps = payload.page === "apps"
     root.filterText = ""
     root.navStack = []
     root.activeMenu = "root"
@@ -71,19 +122,14 @@ Item {
     root.nativeError = ""
     root.nativeRecovered = false
     root.modePending = true
-    Style.refresh()
+    root.opened = true
+    if (root.nativeReady) root.refreshState()
+    else root.startNative(false)
     // The app library rescans icons itself whenever desktop entries change;
     // one explicit refresh per shell session covers icons placed after start.
     if (root.appLibrary && !root.iconsRefreshed) { root.iconsRefreshed = true; root.appLibrary.refreshIcons() }
-    root.evaluateGuards()
-    root.mergeAppRows()
     if (payload.menu) root.setActiveMenu(MenuModel.resolveRoute(root.items, root.itemOrder, payload.menu), false)
-    root.rebuildDisplay(true)
-    root.opened = true
-    // The companion stays loaded between opens; the loader only runs when
-    // it has not been verified in this session or Hyprland reported it gone.
-    if (root.nativeReady) root.refreshState()
-    else nativeLoader.running = true
+    else root.rebuildDisplay(true)
   }
 
   // Hyprland already owns the selected window and layout. Closing only
@@ -94,7 +140,56 @@ Item {
     root.clearDockDrag()
     root.closeAppMenu()
     workspaceAnimation.stop()
-    refreshDebounce.stop()
+    stateSocket.cancel()
+  }
+
+  // Two pages: the workspaces, and the apps (all of them, a menu, or what a
+  // search found). Typing goes to the apps by itself, and clearing what was
+  // typed comes back unless they were asked for (allApps).
+  property bool allApps: false
+  readonly property bool appsPage: root.allApps || root.filterText !== "" || root.activeMenu !== "root"
+  onAppsPageChanged: if (!appsPage) root.releaseTouchKeyboard()
+
+  function showAllApps() {
+    root.closeAppMenu()
+    root.allApps = true
+  }
+
+  function showOverview() {
+    root.allApps = false
+    root.navStack = []
+    root.setActiveMenu("root", false)
+  }
+
+  // Touching the search bar brings up the on-screen keyboard of the Tablet
+  // plugin, if that is there and in tablet mode. It answers with how much of
+  // the bottom of the screen the keyboard covers. Without it this does nothing.
+  property bool touchKeyboard: false
+  property int touchKeyboardHeight: 0
+  function engageSearch(touched) {
+    root.showAllApps()
+    keyCatcher.forceActiveFocus()
+    if (!touched || keyboardSummon.running) return
+    root.touchKeyboard = true
+    keyboardSummon.running = true
+  }
+  function releaseTouchKeyboard() {
+    if (!root.touchKeyboard) return
+    root.touchKeyboard = false
+    root.touchKeyboardHeight = 0
+    Quickshell.execDetached(["omarchy-shell", "osk", "release"])
+  }
+  Process {
+    id: keyboardSummon
+    command: ["omarchy-shell", "osk", "summon", "name"]
+    stdout: SplitParser {
+      onRead: function(line) {
+        var height = parseInt(line, 10)
+        if (root.touchKeyboard && height > 0) root.touchKeyboardHeight = Math.min(height, panel.layoutHeight / 2)
+      }
+    }
+    // Closed while it was still coming up.
+    onExited: if (!root.touchKeyboard) Quickshell.execDetached(["omarchy-shell", "osk", "release"])
   }
 
   property bool nativeReady: false
@@ -110,24 +205,98 @@ Item {
     if (instance) allowed.HYPRLAND_INSTANCE_SIGNATURE = instance
     return allowed
   }
+  // Let the shell finish starting, then load the cached companion. A new
+  // Hyprland needs it compiled again, which waits for the notification's
+  // Rebuild button or the first open. Other errors are reported on demand.
+  Timer {
+    interval: 1500
+    running: true
+    onTriggered: if (!root.nativeReady && !nativeLoader.running && !root.opened) root.startNative(true)
+  }
+
+  readonly property string nativeRebuildTitle: "Omaview needs a rebuild"
+  property bool nativeRebuilding: false
+
+  function startNative(loadOnly) {
+    if (nativeLoader.running) return
+    nativeLoader.loadOnly = loadOnly
+    nativeLoader.running = true
+  }
+
+  // The Rebuild button: omarchy-shell shell call turbinebmw.omaview rebuildNative ''
+  function rebuildNative() {
+    if (root.nativeReady) return "ready"
+    root.nativeRebuilding = true
+    root.startNative(false)
+    return "building"
+  }
+
+  function finishNative(code, loadOnly) {
+    // An open or a Rebuild click that arrived during the startup check.
+    if (code === 3 && loadOnly && (root.opened || root.nativeRebuilding)) {
+      Qt.callLater(function() { root.startNative(false) })
+      return
+    }
+    var rebuilding = root.nativeRebuilding
+    root.nativeRebuilding = false
+    if (code === 0) {
+      root.nativeReady = true
+      if (root.nativeNoticeSent) Quickshell.execDetached(["omarchy-notification-dismiss", root.nativeRebuildTitle])
+      if (rebuilding) root.notifyNative(["-t", "6000", "Omaview is ready", "The native helper was rebuilt and loaded. No restart needed."])
+      if (root.opened) root.refreshState()
+      return
+    }
+    if (code === 3) {
+      root.nativeNoticeSent = true
+      root.notifyNative(["--sticky", root.nativeRebuildTitle,
+        "Its native helper has to be compiled for this version of Hyprland. This takes a few seconds.",
+        "--action", "Rebuild", "omarchy-shell", "shell", "call", "turbinebmw.omaview", "rebuildNative", ""])
+      return
+    }
+    console.warn("Omaview native companion:", root.nativeError)
+    var wasOpened = root.opened
+    if (wasOpened) root.close()
+    var detail = (root.nativeError || "Native Hyprland companion failed to load.").replace(/^Omaview: /, "").slice(0, 400)
+    if (code === 4) {
+      // Clicking a card runs its first action, so that one must be harmless.
+      root.notifyNative(["--sticky", "Omaview needs a new session", detail,
+        "--action", "Later", "true", "--action", "Log out", "omarchy", "system", "logout"])
+    } else if (rebuilding) {
+      root.notifyNative(["--sticky", "Omaview could not be rebuilt", "--body-text", detail,
+        "--action", "Try again", "omarchy-shell", "shell", "call", "turbinebmw.omaview", "rebuildNative", ""])
+    } else if (wasOpened) {
+      root.notifyNative(["Omaview could not open", "--body-text", detail])
+    }
+  }
+
+  property bool nativeNoticeSent: false
+  // At login the notification service may start after this plugin. The app
+  // name is left out: Omarchy's image viewer is also called Omaview.
+  function notifyNative(args) {
+    nativeNotice.attempts = 0
+    nativeNotice.command = ["omarchy-notification-send", "-g", "󰕮", "--transient"].concat(args)
+    nativeNotice.running = true
+  }
+  Process {
+    id: nativeNotice
+    property int attempts: 0
+    onExited: function(code) { if (code !== 0 && ++attempts < 6) nativeNoticeRetry.restart() }
+  }
+  Timer {
+    id: nativeNoticeRetry
+    interval: 2000
+    onTriggered: nativeNotice.running = true
+  }
+
   Process {
     id: nativeLoader
+    property bool loadOnly: false
     clearEnvironment: true
     environment: root.nativeBootstrapEnvironment()
     command: ["/usr/bin/python3", "-I", "-S",
-      decodeURIComponent(Qt.resolvedUrl("native/ensure-native.py").toString().replace(/^file:\/\//, ""))]
+      decodeURIComponent(Qt.resolvedUrl("native/ensure-native.py").toString().replace(/^file:\/\//, ""))].concat(loadOnly ? ["--load-only"] : [])
     stderr: StdioCollector { onStreamFinished: root.nativeError = text.trim() }
-    onExited: function(code) {
-      if (!root.opened) return
-      if (code !== 0) {
-        console.warn("Omaview native companion:", root.nativeError)
-        root.close()
-        Quickshell.execDetached(["/usr/bin/notify-send", "Omaview could not open", root.nativeError || "Native Hyprland companion failed to load."])
-        return
-      }
-      root.nativeReady = true
-      root.refreshState()
-    }
+    onExited: function(code) { root.finishNative(code, loadOnly) }
   }
 
   // A state query that fails while the companion was assumed loaded means
@@ -141,12 +310,15 @@ Item {
     }
     root.nativeRecovered = true
     root.nativeReady = false
-    nativeLoader.running = true
+    root.startNative(false)
   }
 
   function status(arg) {
     return JSON.stringify({ opened: root.opened, nativeReady: root.nativeReady, panelVisible: panel.visible,
+      updates: { snapshots: root.snapshotCount, patches: root.patchCount },
+      timing: { panelReadyMs: root.panelReadyMs, firstFrameMs: root.firstFrameMs, previewsReadyMs: root.previewsReadyMs },
       workspace: root.activeWsId, focusedAddress: root.focusedAddress, rounding: root.previewRounding,
+      page: root.appsPage ? "apps" : "overview", controls: root.controlGeometry(), touchKeyboard: root.touchKeyboard,
       filter: root.filterText, clients: root.clientsByWs, previews: root.previewStatus(), error: root.nativeError,
       dockHintsVisible: root.dockHintsVisible, dockShortcutKeys: root.dockShortcutKeys, dock: root.dockItems,
       launchingApps: Object.keys(root.launchingApps),
@@ -155,12 +327,13 @@ Item {
         rows: root.contextActions.map(function(_, index) { return appMenu.rowGeometry(index) }),
         x: appMenu.card.x, y: appMenu.card.y, w: appMenu.card.width, rowHeight: root.contextRowHeight },
       dockSlots: overviewDock.slotGeometry(), dockDragging: overviewDock.dragging, dockDropValid: overviewDock.dropValid,
-      dockScale: overviewDock.scale, dockWidth: overviewDock.width * overviewDock.scale, dockFitScale: overviewDock.fitScale,
+      dockShown: overviewDock.shown, dockHeight: overviewDock.height, dockRadius: overviewDock.radius, dockWidth: overviewDock.width, dockFitScale: overviewDock.fitScale,
       desktopDock: root.desktopDockEnabled, desktopDocks: root.desktopDockStatus(),
       settings: root.effectiveSettings(), theme: root.themeDockStatus(),
       iconPick: iconPickProc.running ? iconPickProc.appId : "", iconOverrides: root.iconOverrides,
       workspaceMotion: { running: workspaceAnimation.running, position: root.workspacePosition,
-        duration: root.previewDuration, views: root.workspaceStackStatus() }, wallpapers: root.wallpaperStatus() })
+        duration: root.previewDuration, frames: root.slideFrames, maxGapMs: root.slideMaxGap,
+        views: root.workspaceStackStatus() }, wallpapers: root.wallpaperStatus() })
   }
 
   function previewStatus() {
@@ -199,14 +372,16 @@ Item {
   //   overviewOpacity        0..1    backdrop tint opacity when transparent (0.65)
   //   desktopDock            bool    show the dock on the desktop (false)
   //   desktopDockPosition    "bottom" | "left" | "right" | "top"  screen edge ("bottom")
-  //   desktopDockVisibility  "always" | "first-app" | "hidden"    auto-hide mode ("always")
+  //   desktopDockVisibility  "always" | "intellihide" | "autohide" | "off"  ("always");
+  //                          "off" is saved as desktopDock false, keeping the last mode
   //   desktopDockMargin      number  gap from the screen edge, in style units (14)
   //   desktopDockIconSize    number  desktop dock icon size, in style units (35)
   //   desktopDockBorder      bool    outline around the desktop dock (true)
-  //   dockBackground         "theme" | "bar" | "app"  color behind both docks ("theme":
+  //   dockBackground         "theme" | "bar" | "app"  color behind the desktop dock ("theme":
   //                          the theme's [omaview] dock-background, else the bar's)
   //   dockOpacity            0..1    opacity of that color (0.85)
-  //   dockSpacing            number  gap between dock icons, in style units (6)
+  //   dockSpacing            number  gap between dock icons, in style units (6);
+  //                          at most 10 in the overview
   //   dockPadding            number  space around the dock's icons, in style units (10)
   property var settings: ({})
   readonly property var settingLimits: ({
@@ -221,12 +396,25 @@ Item {
   readonly property string overviewBackground: root.overviewBackgroundModes.indexOf(root.settings.overviewBackground) >= 0 ? root.settings.overviewBackground : "transparent"
   readonly property bool powerSaverActive: PowerProfiles.profile === PowerProfile.PowerSaver
   readonly property real overviewOpacity: root.settingNumber("overviewOpacity")
-  readonly property bool desktopDockEnabled: root.settings.desktopDock === true
+  readonly property bool desktopDockEnabled: root.settings.desktopDock === true && root.settings.desktopDockVisibility !== "off"
   readonly property var desktopDockPositionModes: ["bottom", "left", "right", "top"]
   readonly property string desktopDockPosition: root.desktopDockPositionModes.indexOf(root.settings.desktopDockPosition) >= 0 ? root.settings.desktopDockPosition : "bottom"
   readonly property bool desktopDockVertical: root.desktopDockPosition === "left" || root.desktopDockPosition === "right"
-  readonly property var desktopDockVisibilityModes: ["always", "first-app", "hidden"]
-  readonly property string desktopDockVisibility: root.desktopDockVisibilityModes.indexOf(root.settings.desktopDockVisibility) >= 0 ? root.settings.desktopDockVisibility : "always"
+  readonly property var desktopDockVisibilityModes: ["always", "intellihide", "autohide", "off"]
+  readonly property string desktopDockVisibility: root.desktopDockEnabled ? root.dockVisibilityMode(root.settings.desktopDockVisibility) : "off"
+
+  // Earlier versions used Omarchy's names for the auto-hide modes.
+  function dockVisibilityMode(name) {
+    var mode = String(name || "").toLowerCase()
+    if (mode === "first-app") return "intellihide"
+    if (mode === "hidden") return "autohide"
+    return root.desktopDockVisibilityModes.indexOf(mode) >= 0 ? mode : "always"
+  }
+
+  // "off" only turns the dock off, so turning it on again restores the mode.
+  function dockVisibilityPatch(mode) {
+    return mode === "off" ? { desktopDock: false } : { desktopDock: true, desktopDockVisibility: mode }
+  }
   readonly property real desktopDockMargin: Style.space(root.settingNumber("desktopDockMargin"))
   readonly property real desktopDockIconSize: Style.space(root.settingNumber("desktopDockIconSize"))
   readonly property bool desktopDockBorder: root.settings.desktopDockBorder !== false
@@ -304,14 +492,16 @@ Item {
     return barColored && root.followsBarAlpha ? "bar" : ""
   }
 
-  readonly property color dockBackgroundColor: {
-    var themed = root.themeBackground ? root.themeColor(["dock-background"], Color.background) : null
-    return themed !== null ? themed : (root.themeBackground ? Color.bar.background : root.settingBackgroundColor)
-  }
-  readonly property real dockBackgroundAlpha: root.dockAlpha(["dock-background"])
+  // The overview's dock is the same light glass as its search bar, without an
+  // outline, unless the theme has a color or border for it. The dockBackground
+  // and dockOpacity settings are the desktop dock's.
+  readonly property real glassAlpha: 0.09
+  readonly property var themedDockBackground: root.themeBackground ? root.themeColor(["dock-background"], Color.background) : null
+  readonly property color dockBackgroundColor: root.themedDockBackground !== null ? root.themedDockBackground : Color.foreground
+  readonly property real dockBackgroundAlpha: root.themedDockBackground !== null ? root.dockAlpha(["dock-background"]) : root.glassAlpha
   readonly property color dockBorderColor: {
     var themed = root.themeColor(["dock-border"], Color.foreground)
-    return Util.alpha(themed !== null ? themed : Color.foreground, root.themeAlpha(["dock-border"], 0.18))
+    return themed !== null ? Util.alpha(themed, root.themeAlpha(["dock-border"], 0.18)) : "transparent"
   }
   readonly property color desktopDockBackgroundColor: {
     var themed = root.themeBackground ? root.themeColor(["desktop-dock-background", "dock-background"], Color.background) : null
@@ -371,7 +561,9 @@ Item {
   }
 
   function setDesktopDock(enabled) {
-    root.updateSettings({ desktopDock: enabled === true })
+    var patch = { desktopDock: enabled === true }
+    if (enabled && root.settings.desktopDockVisibility === "off") patch.desktopDockVisibility = undefined
+    root.updateSettings(patch)
   }
 
   // omarchy-shell shell call turbinebmw.omaview setting 'desktopDockMargin=20'
@@ -389,7 +581,7 @@ Item {
       if (key === "overviewBackground") value = root.overviewBackgroundModes.indexOf(raw.toLowerCase()) >= 0 ? raw.toLowerCase() : "transparent"
       else if (key === "dockBackground") value = root.dockBackgroundModes.indexOf(raw) >= 0 ? raw : "theme"
       else if (key === "desktopDockPosition") value = root.desktopDockPositionModes.indexOf(raw.toLowerCase()) >= 0 ? raw.toLowerCase() : "bottom"
-      else if (key === "desktopDockVisibility") value = root.desktopDockVisibilityModes.indexOf(raw.toLowerCase()) >= 0 ? raw.toLowerCase() : "always"
+      else if (key === "desktopDockVisibility") value = root.dockVisibilityMode(raw)
       else if (key === "desktopDock" || key === "desktopDockBorder") value = ["on", "true", "1", "yes"].indexOf(raw.toLowerCase()) >= 0
       else {
         value = Number(raw)
@@ -397,9 +589,12 @@ Item {
         var limit = root.settingLimits[key]
         value = Math.max(limit.min, Math.min(limit.max, value))
       }
-      var patch = ({})
-      patch[key] = value
-      root.updateSettings(patch)
+      if (key === "desktopDock") root.setDesktopDock(value)
+      else {
+        var patch = ({})
+        patch[key] = value
+        root.updateSettings(key === "desktopDockVisibility" ? root.dockVisibilityPatch(value) : patch)
+      }
     }
     return JSON.stringify(root.effectiveSettings()[key])
   }
@@ -461,18 +656,34 @@ Item {
 
   // Animation changes only the presentation. Workspace selection and window
   // contents always come from the latest compositor observation.
-  readonly property int previewDuration: 220
+  readonly property int previewDuration: 180
   readonly property int previewEasing: Easing.OutCubic
   property real workspacePosition: 0
   property int workspaceTargetId: 0
   property string workspaceMonitor: ""
   ListModel { id: scrollingWorkspaces }
+  property int slideFrames: 0
+  property int slideMaxGap: 0
+  property double lastSlideFrame: 0
+  Connections {
+    target: workspaceAnimation.running ? panel.contentItem.Window.window : null
+    function onFrameSwapped() {
+      var now = Date.now()
+      if (root.slideFrames) root.slideMaxGap = Math.max(root.slideMaxGap, now - root.lastSlideFrame)
+      root.lastSlideFrame = now
+      root.slideFrames++
+    }
+  }
   NumberAnimation {
     id: workspaceAnimation
     target: root
     property: "workspacePosition"
     duration: root.previewDuration
     easing.type: root.previewEasing
+    onStarted: {
+      root.slideFrames = 0
+      root.slideMaxGap = 0
+    }
     onFinished: root.syncWorkspaceStack(false)
   }
 
@@ -512,6 +723,12 @@ Item {
     var target = ids.indexOf(root.activeWsId)
     if (target < 0) return
     var structureChanged = JSON.stringify(ids) !== JSON.stringify(oldIds)
+    if (canAnimate && !selectionChanged && !structureChanged) {
+      for (var k = 0; k < rows.length; k++)
+        if (scrollingWorkspaces.get(k).workspaceName !== rows[k].name)
+          scrollingWorkspaces.setProperty(k, "workspaceName", rows[k].name)
+      return
+    }
     var oldPosition = root.workspacePosition
     var anchor = oldIds.indexOf(root.workspaceTargetId)
     var newAnchor = ids.indexOf(root.workspaceTargetId)
@@ -559,18 +776,50 @@ Item {
     return root.clientsByWs[wsId] || []
   }
 
-  function refreshState() {
-    if (!root.opened || !root.nativeReady) return
-    if (!stateProc.running) stateProc.running = true
-    else stateProc.rerun = true
+  property int snapshotCount: 0
+  property int patchCount: 0
+  property var clientLocations: ({})
+
+  // The native event contains only changed [address, x, y, width, height]
+  // tuples. Never mix a patch with an older snapshot still in flight.
+  function applyGeometry(raw) {
+    if (!root.stateLoaded || stateSocket.busy) return false
+    var changes
+    try { changes = JSON.parse(raw) } catch (e) { return false }
+    if (!Array.isArray(changes) || !changes.length) return false
+    var next = Object.assign({}, root.clientsByWs)
+    for (var i = 0; i < changes.length; i++) {
+      var row = changes[i]
+      if (!Array.isArray(row) || row.length !== 5) return false
+      var at = root.clientLocations[row[0]]
+      if (!at || !next[at.ws]) return false
+      var clients = next[at.ws]
+      if (clients === root.clientsByWs[at.ws]) clients = next[at.ws] = clients.slice()
+      clients[at.index] = Object.assign({}, clients[at.index], {
+        x: row[1] - root.monitor.x, y: row[2] - root.monitor.y, w: row[3], h: row[4]
+      })
+    }
+    root.lastState = ""
+    root.clientsByWs = next
+    root.patchCount++
+    return true
   }
 
-  function applyState(raw) {
+  function refreshState() {
+    if (!root.opened || !root.nativeReady) return
+    if (stateSocket.busy) {
+      stateSocket.rerun = true
+      return
+    }
+    root.snapshotCount++
+    stateSocket.busy = true
+    stateSocket.rerun = false
+    stateTimeout.restart()
+    stateSocket.connected = true
+  }
+
+  function applyState(raw, data) {
     if (!root.opened) return
-    // Skip identical observations so captures stay alive.
-    if (raw === root.lastState && root.stateLoaded && !root.modePending) return
-    var data
-    try { data = JSON.parse(raw) } catch (e) { root.recoverNative(); return }
     if (!data || typeof data !== "object" || !data.monitors) { root.recoverNative(); return }
 
     root.lastState = raw
@@ -585,7 +834,9 @@ Item {
     var rotated = (mon.transform % 2) === 1
     var w = (rotated ? mon.height : mon.width) / scale
     var h = (rotated ? mon.width : mon.height) / scale
-    root.monitor = { name: mon.name, x: mon.x, y: mon.y, w: w, h: h }
+    if (root.monitor.name !== mon.name || root.monitor.x !== mon.x || root.monitor.y !== mon.y
+        || root.monitor.w !== w || root.monitor.h !== h)
+      root.monitor = { name: mon.name, x: mon.x, y: mon.y, w: w, h: h }
     root.activeWsId = mon.activeWorkspace ? mon.activeWorkspace.id : 1
 
     var wsList = []
@@ -615,6 +866,7 @@ Item {
     }
 
     var byWs = ({})
+    var locations = ({})
     var history = []
     var clients = data.clients || []
     for (var k = 0; k < clients.length; k++) {
@@ -636,8 +888,23 @@ Item {
       history.push(client)
       if (client.wsId <= 0 || c.monitor !== mon.id) continue
       if (!byWs[client.wsId]) byWs[client.wsId] = []
+      locations[client.address] = { ws: client.wsId, index: byWs[client.wsId].length }
       byWs[client.wsId].push(client)
     }
+    // Reuse unchanged arrays so other workspaces keep their preview bindings.
+    for (var id in byWs) {
+      var old = root.clientsByWs[id]
+      var next = byWs[id]
+      if (!old || old.length !== next.length) continue
+      var same = true
+      for (var n = 0; n < next.length && same; n++) {
+        for (var key in next[n]) {
+          if (old[n][key] !== next[n][key]) { same = false; break }
+        }
+      }
+      if (same) byWs[id] = old
+    }
+    root.clientLocations = locations
     root.clientsByWs = byWs
     // Hyprland's focus history is authoritative while the overview is open;
     // the dock keeps following activewindowv2 events after it closes.
@@ -653,23 +920,50 @@ Item {
     root.stateLoaded = true
   }
 
-  Process {
-    id: stateProc
+  // Hyprland socket1 serves one request per connection. Collect bytes until
+  // the full outer object arrives, including replies split across reads.
+  Socket {
+    id: stateSocket
+    path: Quickshell.env("XDG_RUNTIME_DIR") + "/hypr/" + Quickshell.env("HYPRLAND_INSTANCE_SIGNATURE") + "/.socket.sock"
+    property bool busy: false
     property bool rerun: false
-    command: ["/usr/bin/hyprctl", "omaview-state"]
-    stdout: StdioCollector {
-      onStreamFinished: root.applyState(text)
+    function cancel() {
+      busy = false
+      rerun = false
+      stateTimeout.stop()
+      connected = false
     }
-    onExited: function(code) {
-      if (code !== 0) root.recoverNative()
-      if (rerun) { rerun = false; Qt.callLater(root.refreshState) }
+    function finish(raw, data) {
+      if (!busy) return
+      if (rerun) Qt.callLater(root.refreshState)
+      cancel()
+      if (!raw) root.recoverNative()
+      else if (data) root.applyState(raw, data)
+    }
+    onConnectionStateChanged: {
+      if (connected) write("/omaview-state")
+      else if (busy) finish("")
+    }
+    onError: function(error) { if (busy) finish("") }
+    parser: StdioCollector {
+      waitForEnd: false
+      onDataChanged: {
+        if (!stateSocket.busy || !text.endsWith("}")) return
+        if (root.stateLoaded && !root.modePending && text === root.lastState) {
+          stateSocket.finish(text, null)
+          return
+        }
+        var data
+        try { data = JSON.parse(text) } catch (e) { return }
+        stateSocket.finish(text, data)
+      }
     }
   }
 
   Timer {
-    id: refreshDebounce
-    interval: 16
-    onTriggered: root.refreshState()
+    id: stateTimeout
+    interval: 1500
+    onTriggered: stateSocket.finish("")
   }
 
   // Window focus order, most recent first, as normalized addresses. It is
@@ -710,13 +1004,12 @@ Item {
         Hyprland.refreshToplevels()
       }
       if (!root.opened) return
-      if (n === "configreloaded") Style.refresh()
+      if (n === "omaview" && event.data.startsWith("rects:") && root.applyGeometry(event.data.slice(6))) return
       if (n === "omaview" || n === "openwindow" || n === "closewindow" || n === "movewindowv2" || n === "workspacev2"
           || n === "createworkspacev2" || n === "destroyworkspacev2" || n === "changefloatingmode"
           || n === "focusedmonv2" || n === "activewindowv2" || n === "windowtitlev2" || n === "fullscreen"
           || n === "monitoraddedv2" || n === "monitorremoved" || n === "moveworkspacev2" || n === "configreloaded") {
-        // Throttle, not a restarting debounce: continuous drags must refresh.
-        if (!refreshDebounce.running) refreshDebounce.start()
+        Qt.callLater(root.refreshState)
       }
     }
   }
@@ -725,13 +1018,17 @@ Item {
     return String(address || "").toLowerCase().replace(/^0x/, "")
   }
 
-  function toplevelFor(address) {
-    var wanted = root.normalizeAddress(address)
+  readonly property var toplevelsByAddress: {
+    var lookup = ({})
     var tops = Hyprland.toplevels ? Hyprland.toplevels.values : []
     for (var i = 0; i < tops.length; i++) {
-      if (root.normalizeAddress(tops[i].address) === wanted) return tops[i].wayland
+      lookup[root.normalizeAddress(tops[i].address)] = tops[i].wayland
     }
-    return null
+    return lookup
+  }
+
+  function toplevelFor(address) {
+    return root.toplevelsByAddress[root.normalizeAddress(address)] || null
   }
 
   function dispatch(lua) {
@@ -811,7 +1108,7 @@ Item {
       onStreamFinished: root.wallpaperPath = text.trim()
     }
   }
-  onOpenedChanged: if (opened) wallpaperProc.running = true
+
 
   // ------------------------------------------------------------ menu model
 
@@ -826,6 +1123,10 @@ Item {
   property string filterText: ""
   property var rows: []
   property string rowsJson: "[]"
+  property var cachedRootRows: null
+  onItemsChanged: root.cachedRootRows = null
+  onWhenResultsChanged: root.cachedRootRows = null
+  onCheckedResultsChanged: root.cachedRootRows = null
   property var providersLoaded: ({})
   property var providerQueue: []
   property int providerRevision: 0
@@ -883,7 +1184,9 @@ Item {
     if (root.opened) root.rebuildDisplay()
   }
 
-  function mergeAppRows() {
+  // Observe in-place changes (notably icon resets) as well as additions
+  // and removals. DesktopEntry properties can change without a new list.
+  readonly property var applicationRows: {
     var entries = root.appEntries()
     var appRows = []
     for (var j = 0; j < entries.length; j++) {
@@ -904,21 +1207,29 @@ Item {
       })
     }
 
-    var merged = MenuModel.mergeAppRows(root.items, root.itemOrder, appRows)
+    return appRows
+  }
+  onApplicationRowsChanged: Qt.callLater(root.mergeAppRows)
+
+  function mergeAppRows() {
+    var merged = MenuModel.mergeAppRows(root.items, root.itemOrder, root.applicationRows)
     root.items = merged.items
     root.itemOrder = merged.itemOrder
     if (root.opened) root.rebuildDisplay()
   }
 
   // Navigation always resets the grid. Refreshes from guards, providers or
-  // app changes pass no force and are dropped when nothing changed: assigning
+  // app changes keep the current selection when nothing changed. Assigning
   // an equal array would still rebuild every delegate and reload its icon.
-  function rebuildDisplay(force) {
+  function rebuildDisplay(reset) {
     var out = []
     var query = root.filterText.trim()
     var i, entry
 
-    if (root.activeMenu === root.hiddenMenuId) {
+    var home = !query && root.activeMenu === "root"
+    if (home && root.cachedRootRows) {
+      out = root.cachedRootRows
+    } else if (root.activeMenu === root.hiddenMenuId) {
       for (i = 0; i < root.itemOrder.length; i++) {
         entry = root.item(root.itemOrder[i])
         if (!entry || entry.kind !== "app" || !root.isHidden(entry.appId)) continue
@@ -959,10 +1270,14 @@ Item {
       }
     }
 
-    var json = JSON.stringify(out)
-    if (!force && json === root.rowsJson) return
-    root.rowsJson = json
-    root.rows = out
+    var json = out === root.rows ? root.rowsJson : JSON.stringify(out)
+    var changed = json !== root.rowsJson
+    if (changed) {
+      root.rowsJson = json
+      root.rows = out
+    }
+    if (home) root.cachedRootRows = root.rows
+    if (!changed && !reset) return
     grid.currentIndex = out.length > 0 ? 0 : -1
     grid.positionViewAtBeginning()
   }
@@ -1148,18 +1463,13 @@ Item {
           if (tag === "w") nextWhen[id] = line.substring(colon + 1) === "1"
           else if (tag === "c") nextChecked[id] = line.substring(colon + 1) === "1"
         }
-        root.whenResults = nextWhen
-        root.checkedResults = nextChecked
+        if (JSON.stringify(nextWhen) !== JSON.stringify(root.whenResults)) root.whenResults = nextWhen
+        if (JSON.stringify(nextChecked) !== JSON.stringify(root.checkedResults)) root.checkedResults = nextChecked
         if (root.opened) root.rebuildDisplay()
       }
       if (guardProc.outputOverflow) root.guardsPending = false
       else if (root.guardsPending) Qt.callLater(function() { root.evaluateGuards() })
     }
-  }
-
-  Connections {
-    target: root.appLibrary
-    function onAppsChanged() { root.mergeAppRows() }
   }
 
   // Apps that arrive after a failed pin load (DesktopEntries fills in async),
@@ -1168,11 +1478,9 @@ Item {
     target: DesktopEntries.applications
     function onValuesChanged() {
       root.classEntryCache = ({})
-      if (!root.appLibrary) root.mergeAppRows()
       if (root.pinnedLoaded && root.pinned.length === 0 && !pinnedFile.loaded) root.pinned = root.defaultPins()
     }
   }
-  onAppLibraryChanged: root.mergeAppRows()
 
   FileView {
     id: defaultMenuFile
@@ -1197,7 +1505,7 @@ Item {
 
   readonly property string hiddenMenuId: "__omaview_hidden"
   property var hiddenApps: []
-  onHiddenAppsChanged: root.rebuildDisplay()
+  onHiddenAppsChanged: { root.cachedRootRows = null; root.rebuildDisplay() }
 
   function isHidden(appId) { return root.hiddenApps.indexOf(appId) >= 0 }
 
@@ -1231,7 +1539,7 @@ Item {
     : []
   property int contextIndex: 0
   property point contextPoint: Qt.point(0, 0)
-  readonly property int contextRowHeight: Style.space(38)
+  readonly property int contextRowHeight: Style.space(44)
 
   function dockItemFor(keyOrAppId) {
     if (!keyOrAppId) return null
@@ -1267,7 +1575,8 @@ Item {
       if (root.iconOverrides.indexOf(appId) >= 0) actions.push({ label: "Reset icon", action: "resetIcon" })
     }
     if (source === "background")
-      actions.push({ label: root.desktopDockEnabled ? "Hide dock from desktop" : "Show dock on desktop", action: "desktopDock" })
+      actions.push({ kind: "stepper", arrows: true, label: "Desktop dock", key: "desktopDockVisibility", step: 1,
+        value: root.desktopDockVisibility, keep: true })
     if (source === "overviewBackground") {
       actions.push({ kind: "stepper", arrows: true, label: "Background", key: "overviewBackground", step: 1,
         value: root.overviewBackground, keep: true })
@@ -1282,7 +1591,6 @@ Item {
     // The desktop dock's padding opens a settings panel that stays open:
     // switches and steppers run in place and the rows track the settings.
     if (source === "desktopBackground") {
-      actions.push({ kind: "toggle", label: "Show on desktop", action: "desktopDock", checked: root.desktopDockEnabled, keep: true })
       actions.push({ kind: "stepper", arrows: true, label: "Position", key: "desktopDockPosition", step: 1,
         value: root.desktopDockPosition, keep: true })
       actions.push({ kind: "stepper", arrows: true, label: "Visibility", key: "desktopDockVisibility", step: 1,
@@ -1346,7 +1654,7 @@ Item {
       for (var j = 0; j < root.overviewLookKeys.length; j++) clearedOverview[root.overviewLookKeys[j]] = undefined
       root.updateSettings(clearedOverview)
     } else if (action === "resetDock") {
-      var cleared = ({})
+      var cleared = { desktopDock: true }
       for (var i = 0; i < root.dockLookKeys.length; i++) cleared[root.dockLookKeys[i]] = undefined
       root.updateSettings(cleared)
     }
@@ -1368,6 +1676,7 @@ Item {
         : root.desktopDockVisibility
       var count = enumModes.length
       patch[key] = enumModes[((enumModes.indexOf(current) + Math.round(delta)) % count + count) % count]
+      if (key === "desktopDockVisibility") patch = root.dockVisibilityPatch(patch[key])
     } else {
       var limit = root.settingLimits[key]
       var next = Math.round((root.settingNumber(key) + delta) * 100) / 100
@@ -1399,8 +1708,19 @@ Item {
     else if (entry.action) root.runContextAction(appId, entry.action)
   }
 
+  function controlGeometry() {
+    function place(item) {
+      if (!item.visible) return null
+      var point = item.mapToItem(keyCatcher, 0, 0)
+      return { x: point.x, y: point.y, w: item.width, h: item.height }
+    }
+    return { search: place(searchBar), allApps: place(allAppsButton), close: place(closeButton),
+             back: place(backButton), workspaces: place(topArea) }
+  }
+
   function gridSlotGeometry() {
     var result = []
+    if (!root.appsPage) return result
     for (var i = 0; i < grid.count; i++) {
       var tile = grid.itemAtIndex(i)
       if (!tile) continue
@@ -1517,7 +1837,11 @@ Item {
     }
   }
 
-  Component.onCompleted: { root.listIconOverrides(); root.syncIconWarmSources() }
+  Component.onCompleted: {
+    root.listIconOverrides()
+    root.syncIconWarmSources()
+    wallpaperProc.running = true
+  }
 
   // ------------------------------------------------------------------ dock
 
@@ -1528,7 +1852,7 @@ Item {
   property var dockShortcutKeys: []
 
   function clearDockDrag() {
-    overviewDock.clearDrag()
+    if (overviewDock.pressedItem || overviewDock.dragging) overviewDock.clearDrag()
   }
 
   function setDockHints(held) {
@@ -1671,7 +1995,6 @@ Item {
   readonly property var dockItems: {
     var _apps = DesktopEntries.applications.values
     var out = []
-    if (!root.opened && !root.desktopDockEnabled) return out
     var seen = ({})
     var i
 
@@ -1897,30 +2220,67 @@ Item {
   // ---------------------------------------------------------- desktop dock
 
   // The desktop dock is the overview's dock drawn smaller on a Top layer at
-  // any screen edge, reserving space in "always" mode or auto-hiding in
-  // "first-app" / "hidden" modes. Opening the overview scales its dock up out
-  // of a visible bottom desktop dock.
+  // any screen edge. "always" reserves space for it, "intellihide" tucks it
+  // away while a window overlaps it, and "autohide" keeps it tucked until the
+  // pointer reaches its edge. Opening the overview scales its dock up out of
+  // a visible bottom desktop dock.
   readonly property real dockMaxFraction: 0.85
   readonly property real desktopDockScale: root.desktopDockIconSize / Math.max(1, root.dockIcon)
   readonly property int desktopPopupRoom: root.contextRowHeight * 11 + Style.space(28)
   readonly property int desktopHorizontalPopupRoom: Style.space(296)
 
-  function desktopDockVisibleAtBottom(screen) {
-    if (!root.desktopDockEnabled || root.desktopDockPosition !== "bottom") return false
-    for (var i = 0; i < desktopDocks.instances.length; i++) {
-      var window = desktopDocks.instances[i]
-      if (window.screen === screen) return window.contentShown
+  // The dock whose menu is open. It stays up while its settings panel is open
+  // so stepping Visibility through "off" does not take the panel away.
+  property var desktopMenuOwner: null
+  readonly property bool desktopDockPresent: root.desktopDockEnabled || root.desktopMenuOwner !== null
+
+  // Intellihide needs window geometry, which Quickshell only reads on request.
+  // Hyprland has no event for a window being dragged or resized, so geometry
+  // is also polled while windows are in view, faster when one is floating.
+  readonly property bool intellihideActive: root.desktopDockVisibility === "intellihide" && root.dockItems.length > 0
+  // 0 with nothing in view, 1 with only tiled windows, 2 with a floating one.
+  readonly property int windowsInView: {
+    if (!root.intellihideActive) return 0
+    var level = 0
+    var toplevels = Hyprland.toplevels ? Hyprland.toplevels.values : []
+    for (var i = 0; i < toplevels.length; i++) {
+      if (!toplevels[i].workspace || !toplevels[i].workspace.active) continue
+      var ipc = toplevels[i].lastIpcObject
+      if (ipc && ipc.floating) return 2
+      level = 1
     }
-    return false
+    return level
+  }
+  readonly property var geometryEvents: ["openwindow", "closewindow", "movewindowv2", "changefloatingmode",
+    "activewindowv2", "workspacev2", "focusedmonv2", "moveworkspacev2", "activespecial", "configreloaded",
+    "monitoraddedv2", "monitorremoved", "togglegroup", "moveintogroup", "moveoutofgroup", "pin"]
+  onIntellihideActiveChanged: if (intellihideActive) geometryRefresh.restart()
+
+  function refreshDockGeometry() {
+    Hyprland.refreshToplevels()
+    Hyprland.refreshMonitors()
   }
 
-  function desktopDockEntryScale(screen) {
-    for (var i = 0; i < desktopDocks.instances.length; i++) {
-      var window = desktopDocks.instances[i]
-      if (window.screen === screen && window.contentShown && overviewDock.fitScale > 0)
-        return (root.desktopDockScale * window.dock.fitScale) / overviewDock.fitScale
+  Connections {
+    target: Hyprland
+    enabled: root.intellihideActive
+    function onRawEvent(event) {
+      if (root.geometryEvents.indexOf(event.name) >= 0 && !geometryRefresh.running) geometryRefresh.start()
     }
-    return root.desktopDockScale
+  }
+
+  // Lets the layout settle and folds a burst of events into one refresh.
+  Timer {
+    id: geometryRefresh
+    interval: 60
+    onTriggered: root.refreshDockGeometry()
+  }
+
+  Timer {
+    interval: root.windowsInView === 2 ? 400 : 1000
+    repeat: true
+    running: root.windowsInView > 0 && !root.opened
+    onTriggered: Hyprland.refreshToplevels()
   }
 
   function desktopDockStatus() {
@@ -1929,7 +2289,7 @@ Item {
       var window = desktopDocks.instances[i]
       result.push({ screen: window.screen ? window.screen.name : "", visible: window.visible,
         position: window.position, visibility: root.desktopDockVisibility,
-        autohide: window.autohide, tucked: window.tucked, revealed: window.revealed,
+        autohide: window.autohide, overlapped: window.overlapped, tucked: window.tucked, revealed: window.revealed,
         exclusiveZone: window.exclusiveZone, width: window.dock.width * window.dock.scale,
         height: window.dock.height * window.dock.scale, fitScale: window.dock.fitScale,
         slots: window.dock.slotGeometry(), tooltip: window.dock.tooltipGeometry(),
@@ -1941,7 +2301,7 @@ Item {
 
   Variants {
     id: desktopDocks
-    model: root.desktopDockEnabled ? Quickshell.screens : []
+    model: root.desktopDockPresent ? Quickshell.screens : []
 
     delegate: PanelWindow {
       id: desktopPanel
@@ -1972,23 +2332,44 @@ Item {
         return currentFullscreenMode() >= 2
       }
 
-      readonly property bool occupied: {
+      // The dock's place on screen while it is out, in global coordinates.
+      // Independent of the tuck animation, so hiding cannot undo its cause.
+      readonly property rect restingRect: {
+        var w = dockBody.width, h = dockBody.height, gap = root.desktopDockMargin
+        var x = position === "left" ? gap : position === "right" ? screen.width - w - gap : (screen.width - w) / 2
+        var y = position === "top" ? gap : position === "bottom" ? screen.height - h - gap : (screen.height - h) / 2
+        return Qt.rect((monitor ? monitor.x : 0) + x, (monitor ? monitor.y : 0) + y, w, h)
+      }
+
+      // True while a window on the workspace, or on a special workspace shown
+      // over it, reaches into the dock's place.
+      readonly property bool overlapped: {
+        if (root.desktopDockVisibility !== "intellihide") return false
+        var monitorIpc = monitor ? monitor.lastIpcObject : null
+        var specialId = monitorIpc && monitorIpc.specialWorkspace ? monitorIpc.specialWorkspace.id : 0
+        var area = restingRect
         var toplevels = Hyprland.toplevels ? Hyprland.toplevels.values : []
         for (var i = 0; i < toplevels.length; i++) {
-          if (toplevels[i].workspace && toplevels[i].workspace.id === workspaceId) return true
+          var toplevel = toplevels[i]
+          if (!toplevel.workspace) continue
+          var id = toplevel.workspace.id
+          if (id !== workspaceId && (!specialId || id !== specialId)) continue
+          var ipc = toplevel.lastIpcObject
+          if (!ipc || !ipc.at || !ipc.size || ipc.hidden) continue
+          if (ipc.at[0] < area.x + area.width && ipc.at[0] + ipc.size[0] > area.x
+              && ipc.at[1] < area.y + area.height && ipc.at[1] + ipc.size[1] > area.y) return true
         }
         return false
       }
-      readonly property bool autohide: root.desktopDockVisibility === "hidden" || fullscreenMode === 1
-        || (root.desktopDockVisibility === "first-app" && occupied)
+      readonly property bool autohide: root.desktopDockVisibility === "autohide" || fullscreenMode === 1 || overlapped
       property bool revealed: false
       property bool holdOpen: false
       readonly property bool menuOpen: desktopPanel.menuSource !== ""
       readonly property bool tucked: autohide && !(revealed || menuOpen || desktopDock.dragging || holdOpen)
-      readonly property bool shown: root.desktopDockEnabled && root.dockItems.length > 0 && fullscreenMode < 2
+      readonly property bool shown: root.desktopDockPresent && root.dockItems.length > 0 && fullscreenMode < 2
       readonly property bool contentShown: shown && !tucked
 
-      visible: root.desktopDockEnabled && root.dockItems.length > 0
+      visible: root.desktopDockPresent && root.dockItems.length > 0
       color: "transparent"
       WlrLayershell.namespace: "omarchy-omaview-dock"
       WlrLayershell.layer: WlrLayer.Top
@@ -2053,12 +2434,15 @@ Item {
         desktopPanel.menuX = at.x
         desktopPanel.menuY = at.y
         desktopPanel.menuSource = source
+        root.desktopMenuOwner = desktopPanel
         desktopMenu.currentIndex = 0
       }
 
       function closeMenu() {
         desktopPanel.menuAppId = ""
         desktopPanel.menuSource = ""
+        // Deferred: when the dock is off this removes the window we are in.
+        Qt.callLater(function() { if (root.desktopMenuOwner === desktopPanel && !desktopPanel.menuOpen) root.desktopMenuOwner = null })
         if (desktopPanel.autohide) hideTimer.restart()
       }
 
@@ -2150,7 +2534,7 @@ Item {
           id: tuckMotion
           target: dockBody
           property: "tuck"
-          duration: Style.duration(tuckMotion.to > 0 ? 156 : 180)
+          duration: Style.duration(tuckMotion.to > 0 ? 110 : 140)
           easing.type: Easing.OutCubic
         }
 
@@ -2226,13 +2610,15 @@ Item {
   readonly property int edge: Style.space(14)
   readonly property int peek: Style.space(22)
   readonly property int stackGap: Style.space(10)
-  // Non-scrolling layouts: height of the focused workspace's thumbnail, and
-  // how much smaller the others are.
-  readonly property int stripH: Style.space(200)
+  // The workspace in front takes this much of the screen's height, less where
+  // the search bar and dock need the room.
+  readonly property real focusedFraction: 0.75
+  readonly property int controlHeight: Style.space(52)
+  // Non-scrolling layouts: how much smaller the other workspaces are.
   readonly property real stripShrink: 0.8
-  readonly property int cellW: Style.space(116)
-  readonly property int cellH: Style.space(108)
-  readonly property int iconSize: Style.space(56)
+  readonly property int cellW: Style.space(132)
+  readonly property int cellH: Style.space(120)
+  readonly property int iconSize: Style.space(64)
   readonly property int dockIcon: Style.space(44)
   readonly property int radius: Math.max(Style.cornerRadius, Style.space(6))
   readonly property real previewRounding: Math.max(0, Style.cornerRadius)
@@ -2242,16 +2628,11 @@ Item {
     visible: root.opened && root.nativeReady && root.stateLoaded
     onVisibleChanged: {
       if (visible) {
+        root.panelReadyMs = Date.now() - root.openStarted
         keyCatcher.forceActiveFocus()
-        // Grow out of the desktop dock when it is visible along the bottom edge.
-        if (root.desktopDockVisibleAtBottom(panel.screen)) {
-          dockEntry.from = root.desktopDockEntryScale(panel.screen)
-          dockEntry.restart()
-        }
       } else {
         root.setDockHints(false)
-        dockEntry.stop()
-        overviewDock.scale = 1
+        root.releaseTouchKeyboard()
       }
     }
     anchors { top: true; bottom: true; left: true; right: true }
@@ -2277,18 +2658,71 @@ Item {
       }
     }
 
-    readonly property real topH: root.scrollingMode ? Math.round(height * 0.40) : stripFocusedH
+    // The layer loses its dimensions when unmapped. Keep the last fullscreen
+    // geometry so GridView retains the visible tiles and their decoded icons.
+    readonly property real layoutWidth: screen ? screen.width : root.monitor.w
+    readonly property real layoutHeight: screen ? screen.height : root.monitor.h
+    // What is left between the top edge and the search bar.
+    readonly property real roomH: layoutHeight - root.edge - Style.space(12) - root.controlHeight - root.edge
+    readonly property real focusedH: Math.round(layoutHeight * root.focusedFraction)
+    readonly property real topH: root.scrollingMode ? Math.min(roomH, focusedH + 2 * (root.peek + root.stackGap)) : stripFocusedH
     readonly property real mainH: topH - 2 * (root.peek + root.stackGap)
     readonly property real mainScale: mainH / Math.max(1, root.monitor.h)
 
-    // Strip thumbnails shrink together when the workspaces would not fit.
+    // The strip keeps the focused workspace large and centered; others run
+    // off the sides, where a swipe or scroll reaches them.
     readonly property real stripGap: Style.space(14)
-    readonly property real stripFocusedH: {
-      var n = Math.max(1, root.workspaces.length)
-      var aspect = root.monitor.w / Math.max(1, root.monitor.h)
-      var units = aspect * (1 + (n - 1) * root.stripShrink)
-      var fit = (width - root.edge * 2 - (n - 1) * stripGap) / units
-      return Math.round(Math.max(Style.space(60), Math.min(root.stripH, fit)))
+    readonly property real aspect: root.monitor.w / Math.max(1, root.monitor.h)
+    readonly property real stripFocusedH: Math.round(Math.min(roomH, focusedH, (layoutWidth - root.edge * 2) / aspect))
+    readonly property real stripX: layoutWidth / 2 - stripFocusedH * aspect / 2
+      - Math.max(0, root.activeWsIndex) * (stripFocusedH * aspect * root.stripShrink + stripGap)
+
+    // Changing page. Off until the first frame, so opening doesn't animate.
+    readonly property bool animatePage: visible && root.firstFrameMs >= 0
+
+    // A round-ended button big enough for a finger.
+    component PillButton: Rectangle {
+      id: pill
+      property string label: ""
+      property string glyph: ""
+      signal clicked()
+      width: Math.max(height, pillRow.implicitWidth + (label ? Style.space(36) : 0))
+      height: root.controlHeight
+      radius: height / 2
+      color: pillMouse.pressed ? Color.menu.selectedBackground
+        : pillMouse.containsMouse ? Util.alpha(Color.foreground, 0.16) : Util.alpha(Color.foreground, root.glassAlpha)
+
+      Row {
+        id: pillRow
+        anchors.centerIn: parent
+        spacing: Style.space(9)
+        Text {
+          visible: pill.glyph !== ""
+          anchors.verticalCenter: parent.verticalCenter
+          textFormat: Text.PlainText
+          text: pill.glyph
+          color: Color.menu.text
+          font.family: Style.font.family
+          font.pixelSize: Style.font.heading
+        }
+        Text {
+          visible: pill.label !== ""
+          anchors.verticalCenter: parent.verticalCenter
+          textFormat: Text.PlainText
+          text: pill.label
+          color: Color.menu.text
+          font.family: Style.font.family
+          font.pixelSize: Style.font.title
+        }
+      }
+
+      MouseArea {
+        id: pillMouse
+        anchors.fill: parent
+        hoverEnabled: true
+        cursorShape: Qt.PointingHandCursor
+        onClicked: pill.clicked()
+      }
     }
 
     // Backdrop: either solid theme background or a translucent tint that lets
@@ -2305,14 +2739,22 @@ Item {
       onClicked: function(mouse) {
         if (mouse.button === Qt.RightButton)
           root.openAppMenu("", "overviewBackground", mapToItem(keyCatcher, mouse.x, mouse.y))
+        else if (root.appsPage)
+          root.showOverview()
         else
           root.close()
+      }
+      // Holding a finger down is a touchscreen's right click.
+      onPressAndHold: function(mouse) {
+        mouse.accepted = mouse.source !== Qt.MouseEventNotSynthesized
+        if (mouse.accepted) root.openAppMenu("", "overviewBackground", mapToItem(keyCatcher, mouse.x, mouse.y))
       }
     }
 
     Item {
       id: keyCatcher
-      anchors.fill: parent
+      width: panel.layoutWidth
+      height: panel.layoutHeight
       focus: true
 
       function pasteFilter() {
@@ -2362,7 +2804,12 @@ Item {
         }
         if (event.key === Qt.Key_Escape) {
           if (root.filterText) root.setFilter("")
-          else if (!root.goBack()) root.close()
+          else if (root.goBack()) {}
+          else if (root.allApps) root.showOverview()
+          else root.close()
+        } else if (event.key === Qt.Key_Tab && !ctrl) {
+          if (root.appsPage) root.showOverview()
+          else root.showAllApps()
         } else if (ctrl && event.key === Qt.Key_Up) {
           root.stepWorkspace(-1)
         } else if (ctrl && event.key === Qt.Key_Down) {
@@ -2375,6 +2822,13 @@ Item {
           root.setFilter(Util.editedFilter(event, root.filterText))
         } else if (event.key === Qt.Key_Backspace && !root.filterText) {
           root.goBack()
+        } else if (!root.appsPage && [Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down].indexOf(event.key) >= 0) {
+          // Over the workspaces, the arrows move through them.
+          if (event.key === Qt.Key_Left) root.focusDirection("l")
+          else if (event.key === Qt.Key_Right) root.focusDirection("r")
+          else root.stepWorkspace(event.key === Qt.Key_Up ? -1 : 1)
+        } else if (!root.appsPage && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) {
+          root.close()
         } else if (event.key === Qt.Key_Left) {
           grid.moveCurrentIndexLeft()
         } else if (event.key === Qt.Key_Right) {
@@ -2404,17 +2858,22 @@ Item {
       Item {
         id: topArea
         x: 0
-        y: root.edge
+        y: root.edge + Math.max(0, Math.round((panel.roomH - panel.topH) / 2))
         width: parent.width
         height: panel.topH
         clip: true
+        enabled: !root.appsPage
+        opacity: root.appsPage ? 0 : 1
+        visible: opacity > 0
+        Behavior on opacity { enabled: panel.animatePage; NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic } }
 
         // Non-scrolling layouts: every workspace side by side, the focused
-        // one slightly larger.
+        // one centered and slightly larger.
         Row {
           id: strip
           visible: !root.scrollingMode
-          anchors.horizontalCenter: parent.horizontalCenter
+          x: panel.stripX
+          Behavior on x { enabled: panel.animatePage; NumberAnimation { duration: Style.duration(root.previewDuration); easing.type: root.previewEasing } }
           height: panel.stripFocusedH
           spacing: panel.stripGap
 
@@ -2437,8 +2896,9 @@ Item {
               isActive: modelData.id === root.activeWsId
               radius: root.previewRounding * s
               toplevelFor: root.toplevelFor
-              live: panel.visible
-              animationDuration: root.previewDuration
+              onPreviewReady: Qt.callLater(root.checkPreviews)
+              live: panel.visible && root.capturesReady
+              animationDuration: 140
               animationEasing: root.previewEasing
               iconFor: root.iconForClass
               onWorkspaceActivated: function(id) { root.focusWorkspace(id, true) }
@@ -2471,8 +2931,9 @@ Item {
             showBadges: isActive
             radius: root.previewRounding * s
             toplevelFor: root.toplevelFor
-            live: panel.visible
-            animationDuration: root.previewDuration
+            onPreviewReady: Qt.callLater(root.checkPreviews)
+            live: panel.visible && root.capturesReady
+            animationDuration: 140
             animationEasing: root.previewEasing
             iconFor: root.iconForClass
             onWorkspaceActivated: function(id) { root.focusWorkspace(id, true) }
@@ -2498,7 +2959,7 @@ Item {
             acceptedDevices: PointerDevice.TouchScreen
             property string axis: ""
             property real consumed: 0
-            readonly property real swipeStep: Style.space(90)
+            readonly property real swipeStep: Style.space(130)
 
             onActiveChanged: {
               axis = ""
@@ -2575,76 +3036,144 @@ Item {
       }
 
       // ---------------------------------------------------- search / path
+      // At the bottom under the workspaces, with the way to all apps beside it.
+      // On the apps page it moves to the top, clear of the on-screen keyboard,
+      // with the way back and the way out.
       Item {
         id: header
-        anchors.top: topArea.bottom
-        anchors.topMargin: Style.space(12)
+        readonly property real atBottom: parent.height - root.edge - height
+        // Holding Ctrl over the workspaces puts the dock and its letters here.
+        readonly property bool shown: root.appsPage || !root.dockHintsVisible
+        enabled: shown
+        opacity: shown ? 1 : 0
+        Behavior on opacity { enabled: panel.animatePage; NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
         anchors.horizontalCenter: parent.horizontalCenter
-        width: grid.width
-        height: Style.space(36)
+        y: root.appsPage ? root.edge : atBottom
+        width: parent.width - root.edge * 2
+        height: root.controlHeight
+        z: 2
+        Behavior on y { enabled: panel.animatePage; NumberAnimation { duration: Style.duration(180); easing.type: Easing.OutCubic } }
 
-        Rectangle {
+        PillButton {
           id: backButton
           visible: root.activeMenu !== "root" && !root.filterText
           anchors.left: parent.left
-          anchors.verticalCenter: parent.verticalCenter
-          width: backLabel.implicitWidth + Style.space(20)
-          height: parent.height - Style.space(6)
-          radius: height / 2
-          color: backMouse.containsMouse ? Color.menu.selectedBackground : Style.normalFill
-
-          Text {
-            id: backLabel
-            anchors.centerIn: parent
+          width: Math.min(implicitPillWidth, searchBar.x - Style.space(10))
+          readonly property real implicitPillWidth: backMetrics.advanceWidth + Style.space(36)
+          clip: true
+          label: backMetrics.text
+          onClicked: root.goBack()
+          TextMetrics {
+            id: backMetrics
             text: "‹  " + (root.activeMenu === root.hiddenMenuId ? "Hidden" : MenuModel.pathFor(root.items, root.activeMenu))
-            color: Color.menu.text
             font.family: Style.font.family
-            font.pixelSize: Style.font.body
-          }
-
-          MouseArea {
-            id: backMouse
-            anchors.fill: parent
-            hoverEnabled: true
-            onClicked: root.goBack()
+            font.pixelSize: Style.font.title
           }
         }
 
         Rectangle {
-          anchors.centerIn: parent
-          width: Math.min(parent.width, Style.space(340))
+          id: searchBar
+          readonly property real pair: width + Style.space(10) + allAppsButton.width
+          width: Math.min(Style.space(460), parent.width - (allAppsButton.width + Style.space(10)) * (root.appsPage ? 2 : 1))
           height: parent.height
+          x: (parent.width - (root.appsPage ? width : pair)) / 2
           radius: height / 2
-          color: Style.normalFill
-          border.width: root.filterText ? 1 : 0
-          border.color: Util.alpha(Color.accent, 0.6)
+          color: Util.alpha(Color.foreground, searchMouse.pressed ? 0.16 : root.glassAlpha)
+          border.width: root.appsPage ? Math.max(1, Style.space(2)) : 0
+          border.color: Util.alpha(Color.accent, 0.7)
+          Behavior on x { enabled: panel.animatePage; NumberAnimation { duration: Style.duration(180); easing.type: Easing.OutCubic } }
 
           Text {
-            anchors.fill: parent
-            anchors.leftMargin: Style.space(14)
-            anchors.rightMargin: Style.space(14)
-            verticalAlignment: Text.AlignVCenter
-            horizontalAlignment: Text.AlignHCenter
-            elide: Text.ElideLeft
-            text: root.filterText ? root.filterText : "Type to search"
-            color: root.filterText ? Color.menu.text : Color.muted
+            id: searchGlyph
+            anchors.left: parent.left
+            anchors.leftMargin: Style.space(18)
+            anchors.verticalCenter: parent.verticalCenter
+            textFormat: Text.PlainText
+            text: "\u{F0349}"
+            color: Color.muted
             font.family: Style.font.family
-            font.pixelSize: Style.font.body
+            font.pixelSize: Style.font.heading
           }
 
-          MouseArea { anchors.fill: parent; onClicked: {} }
+          Text {
+            id: searchText
+            anchors.left: searchGlyph.right
+            anchors.leftMargin: Style.space(12)
+            anchors.verticalCenter: parent.verticalCenter
+            width: Math.min(implicitWidth, clearButton.x - x - Style.space(6))
+            textFormat: Text.PlainText
+            elide: Text.ElideLeft
+            text: root.filterText ? root.filterText : "Search apps and menus"
+            color: root.filterText ? Color.menu.text : Color.muted
+            font.family: Style.font.family
+            font.pixelSize: Style.font.title
+          }
+
+          // The caret: typing goes here.
+          Rectangle {
+            id: caret
+            visible: root.appsPage
+            x: root.filterText ? searchText.x + searchText.width + 2 : searchText.x - 3
+            anchors.verticalCenter: parent.verticalCenter
+            width: Math.max(1, Style.space(2))
+            height: Style.font.title * 1.3
+            color: Color.accent
+          }
+
+          MouseArea {
+            id: searchMouse
+            anchors.fill: parent
+            cursorShape: Qt.IBeamCursor
+            onClicked: function(mouse) { root.engageSearch(mouse.source !== Qt.MouseEventNotSynthesized) }
+          }
+
+          PillButton {
+            id: clearButton
+            visible: root.filterText !== ""
+            anchors.right: parent.right
+            color: "transparent"
+            glyph: "\u{F0156}"
+            // Stay with the apps: a finger that cleared the search isn't done.
+            onClicked: {
+              root.allApps = true
+              root.setFilter("")
+            }
+          }
+        }
+
+        PillButton {
+          id: allAppsButton
+          visible: !root.appsPage
+          x: searchBar.x + searchBar.width + Style.space(10)
+          glyph: "\u{F003B}"
+          label: "All apps"
+          onClicked: root.showAllApps()
+        }
+
+        PillButton {
+          id: closeButton
+          visible: root.appsPage
+          anchors.right: parent.right
+          glyph: "\u{F0156}"
+          onClicked: root.showOverview()
         }
       }
 
       // -------------------------------------------------- apps and menus
       GridView {
         id: grid
-        anchors.top: header.bottom
-        anchors.topMargin: Style.space(10)
-        anchors.bottom: overviewDock.top
-        anchors.bottomMargin: Style.space(12)
+        y: root.edge + root.controlHeight + Style.space(12)
+        // It ends above the dock, or runs under the on-screen keyboard.
+        readonly property bool aboveDock: overviewDock.displayItems.length > 0 && root.touchKeyboardHeight === 0
+        height: parent.height - y - (aboveDock ? overviewDock.height + root.edge + Style.space(12) : 0)
+        // Room to scroll the last row clear of the edge or the keyboard.
+        bottomMargin: aboveDock ? 0 : Math.max(root.edge, root.touchKeyboardHeight)
+        enabled: root.appsPage
+        opacity: root.appsPage ? 1 : 0
+        visible: opacity > 0
+        Behavior on opacity { enabled: panel.animatePage; NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic } }
         anchors.horizontalCenter: parent.horizontalCenter
-        width: Math.max(1, Math.floor(Math.min(parent.width - root.edge * 4, Style.space(1180)) / root.cellW)) * root.cellW
+        width: Math.max(1, Math.floor((parent.width - root.edge * 2) / root.cellW)) * root.cellW
         cellWidth: root.cellW
         cellHeight: root.cellH
         clip: true
@@ -2753,6 +3282,12 @@ Item {
             hoverEnabled: true
             acceptedButtons: Qt.LeftButton | Qt.RightButton
             onPositionChanged: grid.currentIndex = tile.index
+            onPressed: grid.currentIndex = tile.index
+            onPressAndHold: function(mouse) {
+              mouse.accepted = tile.isApp && mouse.source !== Qt.MouseEventNotSynthesized
+              if (mouse.accepted) root.openAppMenu(tile.modelData.appId,
+                root.activeMenu === root.hiddenMenuId ? "hidden" : "launcher", mapToItem(keyCatcher, mouse.x, mouse.y))
+            }
             onClicked: function(mouse) {
               if (mouse.button === Qt.RightButton) {
                 if (tile.isApp) root.openAppMenu(tile.modelData.appId,
@@ -2778,14 +3313,20 @@ Item {
       // ------------------------------------------------------------ dock
       Dock {
         id: overviewDock
+        // It belongs to the apps page. Holding Ctrl brings it up anywhere, for
+        // its letters; the on-screen keyboard takes its place.
+        readonly property bool shown: root.dockHintsVisible || (root.appsPage && root.touchKeyboardHeight === 0)
+        enabled: shown
+        opacity: shown ? 1 : 0
+        visible: displayItems.length > 0 && opacity > 0
+        Behavior on opacity { enabled: panel.animatePage; NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic } }
         anchors.bottom: parent.bottom
-        // Sit where the desktop dock sits when it is on the bottom, so the scale-up starts in place.
-        anchors.bottomMargin: root.desktopDockEnabled && root.desktopDockPosition === "bottom" ? root.desktopDockMargin : root.edge
+        anchors.bottomMargin: root.edge
         anchors.horizontalCenter: parent.horizontalCenter
-        transformOrigin: Item.Bottom
-        maxWidth: (parent.width > 0 ? parent.width : (panel.screen ? panel.screen.width : 0)) * root.dockMaxFraction
+        maxWidth: panel.layoutWidth * root.dockMaxFraction
         iconSize: root.dockIcon
-        spacing: root.dockSpacing
+        spacing: Math.min(root.dockSpacing, Style.space(10))
+        radius: height / 2
         padding: root.dockPadding
         items: root.dockItems
         pinnedOrder: root.pinned
@@ -2796,21 +3337,12 @@ Item {
         backgroundColor: root.dockBackgroundColor
         backgroundOpacity: root.dockBackgroundAlpha
         borderColor: root.dockBorderColor
+        borderVisible: root.dockBorderColor.a > 0
         onActivated: function(item, forceNew) { root.activateDockItem(item, forceNew) }
         onContextRequested: function(item, at) { root.openAppMenu(item.appId || item.key, "dock", at) }
         onBackgroundContextRequested: function(at) { root.openAppMenu("", "background", at) }
         onReordered: function(appIds) { root.savePins(appIds) }
         onScrolled: function(steps) { root.scrollWorkspaces(steps) }
-      }
-
-      NumberAnimation {
-        id: dockEntry
-        target: overviewDock
-        property: "scale"
-        from: root.desktopDockScale
-        to: 1
-        duration: root.previewDuration
-        easing.type: root.previewEasing
       }
 
       // Keep the menu in this layer so native keyboard routing and pointer

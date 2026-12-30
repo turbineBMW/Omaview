@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 PLUGIN = Path(__file__).resolve().parents[1]
@@ -15,6 +16,35 @@ SPEC.loader.exec_module(BOOTSTRAP)
 
 
 class NativeBootstrapSecurityTests(unittest.TestCase):
+    def test_loaded_companion_protocol_versions(self):
+        with patch.object(BOOTSTRAP, "read_json_command") as read:
+            read.return_value = []
+            self.assertFalse(BOOTSTRAP.native_loaded("hyprctl", {}))
+            for version in ("1.1.4", BOOTSTRAP.PLUGIN_VERSION):
+                read.return_value = [{"name": "omaview", "version": version}]
+                self.assertTrue(BOOTSTRAP.native_loaded("hyprctl", {}))
+            for version in ("1.1.3", "unknown", None):
+                read.return_value = [{"name": "omaview", "version": version}]
+                with self.assertRaises(BOOTSTRAP.BootstrapError):
+                    BOOTSTRAP.native_loaded("hyprctl", {})
+
+    def test_older_companion_and_updated_headers_need_a_new_session(self):
+        with patch.object(BOOTSTRAP, "read_json_command", return_value=[{"name": "omaview", "version": "1.1.3"}]):
+            with self.assertRaises(BOOTSTRAP.RestartRequired):
+                BOOTSTRAP.native_loaded("hyprctl", {})
+        header = '''#define GIT_COMMIT_HASH    "abc"
+#define AQUAMARINE_VERSION "0.16.0"
+#define AQUAMARINE_VERSION_MAJOR 0
+#define HYPRLANG_VERSION "0.6.8"
+#define HYPRUTILS_VERSION "0.14.5"
+#define HYPRCURSOR_VERSION "0.1.14"
+#define HYPRGRAPHICS_VERSION "0.8.0"
+'''
+        self.assertEqual(BOOTSTRAP.header_abi(header), "abc_aq_0.16_hu_0.14_hg_0.8_hc_0.1_hlg_0.6")
+        self.assertIsNone(BOOTSTRAP.header_abi("#define GIT_COMMIT_HASH \"abc\""))
+        with self.assertRaises(BOOTSTRAP.RestartRequired):
+            BOOTSTRAP.require_matching_headers("another_abi")
+
     def test_subprocess_environment_is_an_allowlist(self):
         poisoned = {
             "BASH_ENV": "/tmp/attacker",

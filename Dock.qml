@@ -210,6 +210,11 @@ Rectangle {
     onClicked: function(mouse) {
       if (mouse.button === Qt.RightButton) dock.backgroundContextRequested(mapToItem(null, mouse.x, mouse.y))
     }
+    // Holding a finger down is a touchscreen's right click.
+    onPressAndHold: function(mouse) {
+      mouse.accepted = mouse.source !== Qt.MouseEventNotSynthesized
+      if (mouse.accepted) dock.backgroundContextRequested(mapToItem(null, mouse.x, mouse.y))
+    }
     onWheel: function(event) {
       event.accepted = true
       if (event.phase === Qt.ScrollMomentum) return
@@ -290,9 +295,9 @@ Rectangle {
             sourceSize.width: 128
             sourceSize.height: 128
             asynchronous: true
-            Behavior on scale { NumberAnimation { duration: Style.duration(110); easing.type: Easing.OutCubic } }
-            Behavior on x { NumberAnimation { duration: Style.duration(110); easing.type: Easing.OutCubic } }
-            Behavior on y { NumberAnimation { duration: Style.duration(110); easing.type: Easing.OutCubic } }
+            Behavior on scale { NumberAnimation { duration: Style.duration(90); easing.type: Easing.OutCubic } }
+            Behavior on x { NumberAnimation { duration: Style.duration(90); easing.type: Easing.OutCubic } }
+            Behavior on y { NumberAnimation { duration: Style.duration(90); easing.type: Easing.OutCubic } }
           }
 
           Grid {
@@ -399,6 +404,13 @@ Rectangle {
               var dx = mouse.x - pressPoint.x, dy = mouse.y - pressPoint.y
               if (!dock.dragging && dx * dx + dy * dy < drag.threshold * drag.threshold) return
               dock.updateDrag(mapToItem(dock, mouse.x, mouse.y))
+            }
+            onPressAndHold: function(mouse) {
+              mouse.accepted = mouse.source !== Qt.MouseEventNotSynthesized && !dock.dragging
+              if (!mouse.accepted) return
+              // The menu takes over: this press no longer drags or launches.
+              dock.cancelDrag()
+              dock.contextRequested(dockSlot.item, mapToItem(null, mouse.x, mouse.y))
             }
             onReleased: function(mouse) {
               if (mouse.button === Qt.LeftButton && dock.pressedItem) dock.finishDrag()

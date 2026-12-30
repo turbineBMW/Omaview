@@ -17,7 +17,7 @@ Item {
   property var actions: []
   property int currentIndex: 0
   property point at: Qt.point(0, 0)
-  property int rowHeight: Style.space(38)
+  property int rowHeight: Style.space(44)
   property real radius: Style.space(6)
   // With above set, the card opens upward from the point instead of downward.
   // With alignRight set, the card opens leftward from the point instead of rightward.
@@ -34,7 +34,7 @@ Item {
     property color textColor: Color.menu.text
     signal step()
     signal hovered()
-    width: Style.space(26)
+    width: Style.space(34)
     height: width
     radius: Style.space(6)
     opacity: active ? 1 : 0.35
