@@ -75,9 +75,8 @@ to restore the originals.
 
 ## Workspaces
 
-With Hyprland's scrolling layout, the current workspace sits in the center,
-about three quarters of the screen high, with neighboring workspaces peeking in
-above and below. Other layouts put the workspaces side by side with the current
+With Hyprland's scrolling layout, the current workspace sits in the center at
+half the screen's size, with its neighbors above and below. Other layouts put the workspaces side by side with the current
 one in the center. The search bar and **All apps** sit underneath.
 
 - Click or tap a window to focus it and close the overview. Middle-click it, or press
@@ -90,6 +89,9 @@ one in the center. The search bar and **All apps** sit underneath.
 - Scroll over the workspaces to switch between them. Scrolling sideways moves
   through windows in the scrolling layout. When windows run off the screen, click
   the arrow chips on the edges of the current workspace to scroll to them.
+- **Ctrl +** and **Ctrl −** make the workspaces larger or smaller, and **Ctrl 0**
+  goes back to the default. The size is saved, and is also in the panel you get by
+  right-clicking empty space.
 - **Ctrl+Up/Down** switches workspaces. Moving past the last occupied one gives
   you an empty workspace.
 - **Ctrl+Left/Right** moves focus between windows using the current layout. While
@@ -215,6 +217,7 @@ and **theme** while the theme sets its own background alpha.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `overviewBackground` | `"transparent"` | Shared background mode for the overview and both docks: `"transparent"` (uses `overviewOpacity` and `dockOpacity`, letting Hyprland's blur show through), `"solid"` (opaque theme background for the overview and docks), or `"auto"` (solid while `power-profiles-daemon` is in `power-saver`, transparent otherwise) |
+| `overviewZoom` | `0.5` | Size of a workspace in the overview as a share of the screen, 0.2 to 0.75. The default, the maximum and the gap between workspaces match Niri's. The largest sizes stop growing when they would hide the neighboring workspaces |
 | `overviewOpacity` | `0.65` | Opacity of the overview backdrop while `overviewBackground` is `"transparent"`, 0 to 1 |
 | `desktopDockPosition` | `"bottom"` | Screen edge for the desktop dock: `"bottom"`, `"left"`, `"right"`, or `"top"` |
 | `desktopDockVisibility` | `"always"` | `"always"`, `"intellihide"`, `"autohide"` or `"off"`, as above. Choosing `"off"` saves `desktopDock` as `false` and keeps the last mode for when it is turned on again. The older `"first-app"` and `"hidden"` still work, as `"intellihide"` and `"autohide"` |
@@ -269,7 +272,7 @@ The border keys always apply. The desktop dock's settings panel cycles
 ### Overview background and glass blur
 
 Right-click empty space in the overview to open its stay-open background panel:
-cycle **Background** between **transparent**, **solid**, and **auto**, step
+step **Size**, cycle **Background** between **transparent**, **solid**, and **auto**, step
 **Opacity** with **−** / **+** while transparent (or use the Left/Right arrow
 keys), and use **Reset to defaults** to clear the overview settings. Both docks
 follow the same mode: **solid** makes the overview and docks opaque, **auto**
@@ -277,7 +280,7 @@ switches them to opaque while `power-profiles-daemon` is in `power-saver` and
 back to transparent otherwise, and **transparent** uses `overviewOpacity` for
 the backdrop and layers `dockOpacity` on top of it for the overview dock (hiding
 the desktop copy behind the overview so it never ghosts through). The same keys
-(`overviewBackground` and `overviewOpacity`) live in
+(`overviewZoom`, `overviewBackground` and `overviewOpacity`) live in
 `~/.config/omarchy/omaview.json` and can be read or set with
 `omarchy-shell shell call turbinebmw.omaview setting 'key=value'`.
 

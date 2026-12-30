@@ -114,7 +114,7 @@ the rest of the companion. It does not replace Hyprland functions. Monitor
 listeners are removed on disconnect and plugin unload.
 
 QML starts captures only for window rectangles intersecting the overview's
-visible area, including the clipped peeks above and below. Fully clipped
+visible area, including clipped workspaces above and below. Fully clipped
 previews release their capture source; closing releases all preview sources.
 
 ## Distribution

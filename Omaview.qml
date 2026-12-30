@@ -369,6 +369,8 @@ Item {
   // ~/.config/omarchy/omaview.json, all keys optional:
   //   overviewBackground     "transparent" | "solid" | "auto"  backdrop & dock mode
   //                          ("transparent"; "auto" goes solid in power-saver)
+  //   overviewZoom           0.2..0.75  size of a workspace in the overview, as a
+  //                          share of the screen; Niri's default and maximum (0.5)
   //   overviewOpacity        0..1    backdrop tint opacity when transparent (0.65)
   //   desktopDock            bool    show the dock on the desktop (false)
   //   desktopDockPosition    "bottom" | "left" | "right" | "top"  screen edge ("bottom")
@@ -385,6 +387,7 @@ Item {
   //   dockPadding            number  space around the dock's icons, in style units (10)
   property var settings: ({})
   readonly property var settingLimits: ({
+    overviewZoom: { fallback: 0.5, min: 0.2, max: 0.75 },
     overviewOpacity: { fallback: 0.65, min: 0, max: 1 },
     desktopDockMargin: { fallback: 14, min: 0, max: 200 },
     desktopDockIconSize: { fallback: 35, min: 16, max: 96 },
@@ -395,6 +398,7 @@ Item {
   readonly property var overviewBackgroundModes: ["transparent", "solid", "auto"]
   readonly property string overviewBackground: root.overviewBackgroundModes.indexOf(root.settings.overviewBackground) >= 0 ? root.settings.overviewBackground : "transparent"
   readonly property bool powerSaverActive: PowerProfiles.profile === PowerProfile.PowerSaver
+  readonly property real overviewZoom: root.settingNumber("overviewZoom")
   readonly property real overviewOpacity: root.settingNumber("overviewOpacity")
   readonly property bool desktopDockEnabled: root.settings.desktopDock === true && root.settings.desktopDockVisibility !== "off"
   readonly property var desktopDockPositionModes: ["bottom", "left", "right", "top"]
@@ -572,7 +576,7 @@ Item {
     var text = String(arg || "").trim()
     var at = text.indexOf("=")
     var key = (at >= 0 ? text.substring(0, at) : text).trim()
-    var known = ["overviewBackground", "overviewOpacity", "desktopDock", "desktopDockPosition", "desktopDockVisibility",
+    var known = ["overviewBackground", "overviewZoom", "overviewOpacity", "desktopDock", "desktopDockPosition", "desktopDockVisibility",
       "desktopDockMargin", "desktopDockIconSize", "desktopDockBorder", "dockBackground", "dockOpacity", "dockSpacing", "dockPadding"]
     if (known.indexOf(key) < 0) return "unknown setting: " + key
     if (at >= 0) {
@@ -600,7 +604,7 @@ Item {
   }
 
   function effectiveSettings() {
-    return { overviewBackground: root.overviewBackground, overviewOpacity: root.overviewOpacity,
+    return { overviewBackground: root.overviewBackground, overviewZoom: root.overviewZoom, overviewOpacity: root.overviewOpacity,
       desktopDock: root.desktopDockEnabled, desktopDockPosition: root.desktopDockPosition,
       desktopDockVisibility: root.desktopDockVisibility, desktopDockMargin: root.settingNumber("desktopDockMargin"),
       desktopDockIconSize: root.settingNumber("desktopDockIconSize"), desktopDockBorder: root.desktopDockBorder,
@@ -837,7 +841,8 @@ Item {
     if (root.monitor.name !== mon.name || root.monitor.x !== mon.x || root.monitor.y !== mon.y
         || root.monitor.w !== w || root.monitor.h !== h)
       root.monitor = { name: mon.name, x: mon.x, y: mon.y, w: w, h: h }
-    root.activeWsId = mon.activeWorkspace ? mon.activeWorkspace.id : 1
+    // Hyprland 0.57 leaves the id out for special workspaces; 0 is never shown.
+    root.activeWsId = mon.activeWorkspace ? mon.activeWorkspace.id || 0 : 1
 
     var wsList = []
     var activeLayout = ""
@@ -845,12 +850,12 @@ Item {
     for (var j = 0; j < all.length; j++) {
       var ws = all[j]
       if (ws.id === root.activeWsId) activeLayout = String(ws.tiledLayout || "")
-      if (ws.id <= 0 || ws.monitorID !== mon.id) continue
+      if (!(ws.id > 0) || ws.monitorID !== mon.id) continue
       wsList.push({ id: ws.id, name: String(ws.name || ws.id) })
     }
     wsList.sort(function(a, b) { return a.id - b.id })
     var highestId = 0
-    for (var wi = 0; wi < all.length; wi++) highestId = Math.max(highestId, all[wi].id)
+    for (var wi = 0; wi < all.length; wi++) highestId = Math.max(highestId, all[wi].id || 0)
     root.nextFreeWsId = highestId + 1
     if (JSON.stringify(wsList) !== JSON.stringify(root.workspaces)) root.workspaces = wsList
     root.activeLayout = activeLayout
@@ -883,7 +888,7 @@ Item {
         floating: c.floating === true,
         focused: c.address === root.focusedAddress,
         focusOrder: c.focusHistoryID,
-        wsId: c.workspace ? c.workspace.id : 0
+        wsId: c.workspace ? c.workspace.id || 0 : 0
       }
       history.push(client)
       if (client.wsId <= 0 || c.monitor !== mon.id) continue
@@ -1578,6 +1583,7 @@ Item {
       actions.push({ kind: "stepper", arrows: true, label: "Desktop dock", key: "desktopDockVisibility", step: 1,
         value: root.desktopDockVisibility, keep: true })
     if (source === "overviewBackground") {
+      actions.push(root.dockSettingRow("Size", "overviewZoom", 0.05))
       actions.push({ kind: "stepper", arrows: true, label: "Background", key: "overviewBackground", step: 1,
         value: root.overviewBackground, keep: true })
       var overviewOpacityRow = root.dockSettingRow("Opacity", "overviewOpacity", 0.05)
@@ -1619,14 +1625,14 @@ Item {
   function dockSettingRow(label, key, step) {
     var limit = root.settingLimits[key]
     var value = root.settingNumber(key)
-    var percent = key === "dockOpacity" || key === "overviewOpacity"
+    var percent = key === "dockOpacity" || key === "overviewOpacity" || key === "overviewZoom"
     return { kind: "stepper", label: label, key: key, step: step, keep: true,
       value: percent ? Math.round(value * 100) + "%" : String(Math.round(value * 10) / 10),
       canDec: value > limit.min, canInc: value < limit.max }
   }
 
   // Keys each settings panel edits; Reset to defaults removes them.
-  readonly property var overviewLookKeys: ["overviewBackground", "overviewOpacity"]
+  readonly property var overviewLookKeys: ["overviewBackground", "overviewZoom", "overviewOpacity"]
   readonly property var dockLookKeys: ["desktopDockPosition", "desktopDockVisibility", "desktopDockMargin", "desktopDockIconSize",
     "desktopDockBorder", "dockBackground", "dockOpacity", "dockSpacing", "dockPadding"]
 
@@ -2346,14 +2352,14 @@ Item {
       readonly property bool overlapped: {
         if (root.desktopDockVisibility !== "intellihide") return false
         var monitorIpc = monitor ? monitor.lastIpcObject : null
-        var specialId = monitorIpc && monitorIpc.specialWorkspace ? monitorIpc.specialWorkspace.id : 0
+        // By name: Hyprland 0.57 gives special workspaces no id.
+        var specialName = monitorIpc && monitorIpc.specialWorkspace ? monitorIpc.specialWorkspace.name : ""
         var area = restingRect
         var toplevels = Hyprland.toplevels ? Hyprland.toplevels.values : []
         for (var i = 0; i < toplevels.length; i++) {
           var toplevel = toplevels[i]
           if (!toplevel.workspace) continue
-          var id = toplevel.workspace.id
-          if (id !== workspaceId && (!specialId || id !== specialId)) continue
+          if (toplevel.workspace.id !== workspaceId && (!specialName || toplevel.workspace.name !== specialName)) continue
           var ipc = toplevel.lastIpcObject
           if (!ipc || !ipc.at || !ipc.size || ipc.hidden) continue
           if (ipc.at[0] < area.x + area.width && ipc.at[0] + ipc.size[0] > area.x
@@ -2609,13 +2615,9 @@ Item {
 
   readonly property int edge: Style.space(14)
   readonly property int peek: Style.space(22)
-  readonly property int stackGap: Style.space(10)
-  // The workspace in front takes this much of the screen's height, less where
-  // the search bar and dock need the room.
-  readonly property real focusedFraction: 0.75
+  // Between workspaces, as a share of a workspace's height, like Niri.
+  readonly property real workspaceGap: 0.1
   readonly property int controlHeight: Style.space(52)
-  // Non-scrolling layouts: how much smaller the other workspaces are.
-  readonly property real stripShrink: 0.8
   readonly property int cellW: Style.space(132)
   readonly property int cellH: Style.space(120)
   readonly property int iconSize: Style.space(64)
@@ -2664,18 +2666,21 @@ Item {
     readonly property real layoutHeight: screen ? screen.height : root.monitor.h
     // What is left between the top edge and the search bar.
     readonly property real roomH: layoutHeight - root.edge - Style.space(12) - root.controlHeight - root.edge
-    readonly property real focusedH: Math.round(layoutHeight * root.focusedFraction)
-    readonly property real topH: root.scrollingMode ? Math.min(roomH, focusedH + 2 * (root.peek + root.stackGap)) : stripFocusedH
-    readonly property real mainH: topH - 2 * (root.peek + root.stackGap)
+    readonly property real zoomedH: layoutHeight * root.overviewZoom
+    // The stack runs from the screen's edge to the search bar, so workspaces
+    // above and below show as far as they fit. The largest sizes still leave them a sliver.
+    readonly property real topH: root.scrollingMode ? root.edge + roomH : stripH
+    readonly property real mainH: Math.round(Math.min(zoomedH, (roomH - 2 * root.peek) / (1 + 2 * root.workspaceGap)))
+    readonly property real mainGap: Math.round(mainH * root.workspaceGap)
     readonly property real mainScale: mainH / Math.max(1, root.monitor.h)
 
-    // The strip keeps the focused workspace large and centered; others run
-    // off the sides, where a swipe or scroll reaches them.
-    readonly property real stripGap: Style.space(14)
+    // The strip keeps the focused workspace centered; others run off the
+    // sides, where a swipe or scroll reaches them.
+    readonly property real stripGap: Math.round(stripH * root.workspaceGap)
     readonly property real aspect: root.monitor.w / Math.max(1, root.monitor.h)
-    readonly property real stripFocusedH: Math.round(Math.min(roomH, focusedH, (layoutWidth - root.edge * 2) / aspect))
-    readonly property real stripX: layoutWidth / 2 - stripFocusedH * aspect / 2
-      - Math.max(0, root.activeWsIndex) * (stripFocusedH * aspect * root.stripShrink + stripGap)
+    readonly property real stripH: Math.round(Math.min(roomH, zoomedH, (layoutWidth - root.edge * 2) / aspect))
+    readonly property real stripX: layoutWidth / 2 - stripH * aspect / 2
+      - Math.max(0, root.activeWsIndex) * (stripH * aspect + stripGap)
 
     // Changing page. Off until the first frame, so opening doesn't animate.
     readonly property bool animatePage: visible && root.firstFrameMs >= 0
@@ -2810,6 +2815,12 @@ Item {
         } else if (event.key === Qt.Key_Tab && !ctrl) {
           if (root.appsPage) root.showOverview()
           else root.showAllApps()
+        } else if (ctrl && !root.appsPage && (event.key === Qt.Key_Plus || event.key === Qt.Key_Equal)) {
+          root.stepSetting("overviewZoom", 0.05)
+        } else if (ctrl && !root.appsPage && (event.key === Qt.Key_Minus || event.key === Qt.Key_Underscore)) {
+          root.stepSetting("overviewZoom", -0.05)
+        } else if (ctrl && !root.appsPage && event.key === Qt.Key_0) {
+          root.updateSettings({ overviewZoom: undefined })
         } else if (ctrl && event.key === Qt.Key_Up) {
           root.stepWorkspace(-1)
         } else if (ctrl && event.key === Qt.Key_Down) {
@@ -2858,7 +2869,7 @@ Item {
       Item {
         id: topArea
         x: 0
-        y: root.edge + Math.max(0, Math.round((panel.roomH - panel.topH) / 2))
+        y: root.scrollingMode ? 0 : root.edge + Math.round((panel.roomH - panel.topH) / 2)
         width: parent.width
         height: panel.topH
         clip: true
@@ -2868,13 +2879,13 @@ Item {
         Behavior on opacity { enabled: panel.animatePage; NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic } }
 
         // Non-scrolling layouts: every workspace side by side, the focused
-        // one centered and slightly larger.
+        // one centered.
         Row {
           id: strip
           visible: !root.scrollingMode
           x: panel.stripX
           Behavior on x { enabled: panel.animatePage; NumberAnimation { duration: Style.duration(root.previewDuration); easing.type: root.previewEasing } }
-          height: panel.stripFocusedH
+          height: panel.stripH
           spacing: panel.stripGap
 
           Repeater {
@@ -2882,14 +2893,13 @@ Item {
             model: root.scrollingMode ? [] : root.workspaces
             delegate: WorkspaceView {
               required property var modelData
-              readonly property real thumbH: panel.stripFocusedH * (isActive ? 1 : root.stripShrink)
               anchors.verticalCenter: parent.verticalCenter
               wsId: modelData.id
               wsName: modelData.name
               clients: root.clientsFor(modelData.id)
               monW: root.monitor.w
               monH: root.monitor.h
-              s: thumbH / Math.max(1, root.monitor.h)
+              s: panel.stripH / Math.max(1, root.monitor.h)
               width: wallW
               wallpaper: root.wallpaper
               clipToMonitor: true
@@ -2909,7 +2919,7 @@ Item {
         }
 
         // Stable workspace previews slide through the viewport together.
-        // The adjacent workspaces naturally remain visible as narrow peeks.
+        // The neighbors show above and below as far as they fit.
         Repeater {
           id: scrollingPreviews
           model: scrollingWorkspaces
@@ -2919,7 +2929,7 @@ Item {
             required property string workspaceName
             visible: root.scrollingMode
             width: parent.width
-            y: root.peek + root.stackGap + (index - root.workspacePosition) * (height + root.stackGap)
+            y: Math.round((panel.topH - panel.mainH) / 2) + (index - root.workspacePosition) * (height + panel.mainGap)
             wsId: workspaceId
             wsName: workspaceName
             clients: root.clientsFor(workspaceId)
