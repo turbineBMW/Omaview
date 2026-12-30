@@ -15,16 +15,34 @@
 
 #include <hyprland/src/protocols/LayerShell.hpp>
 
-#include <chrono>
+#include <algorithm>
+#include <cstdint>
+#include <format>
 #include <stdexcept>
+#include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace {
 constexpr auto NAMESPACE = "omarchy-omaview";
 std::vector<CHyprSignalListener> listeners;
 std::unordered_map<MONITORID, CHyprSignalListener> captureListeners;
-std::string lastGeometry;
-std::chrono::steady_clock::time_point lastCheck;
+
+struct SWindowGeometry {
+    // Identities to compare, never dereferenced: either may be gone by the next frame.
+    const void* window    = nullptr;
+    const void* workspace = nullptr;
+    int         x = 0, y = 0, w = 0, h = 0;
+
+    bool        operator==(const SWindowGeometry&) const = default;
+    static bool sameWindow(const SWindowGeometry& a, const SWindowGeometry& b) {
+        return a.window == b.window && a.workspace == b.workspace;
+    }
+};
+// Hyprland cuts event data off at 1024 bytes, which would leave invalid JSON.
+constexpr size_t MAX_RECTS = 1000;
+std::vector<SWindowGeometry> geometry, lastGeometry;
+bool                         geometryKnown = false;
 
 PHLLS overview() {
     for (const auto& layer : Desktop::layerState()->layers()) {
@@ -98,33 +116,48 @@ void watchMonitor(PHLMONITOR monitor) {
     });
 }
 
-void geometryChanged() {
-    if (!overview()) {
+// IPC has no geometry event. Observe compositor layout output, never user
+// actions. Match the goal coordinates exported by `hyprctl clients`.
+void geometryChanged(PHLMONITOR monitor) {
+    const auto layer = overview();
+    if (!layer) {
         lastGeometry.clear();
+        geometryKnown = false;
         return;
     }
-    const auto now = std::chrono::steady_clock::now();
-    if (now - lastCheck < std::chrono::milliseconds(16))
+    // Every output renders on its own; one comparison per overview frame is enough.
+    if (layer->m_monitor != monitor)
         return;
-    lastCheck = now;
 
-    // IPC has no geometry event. Observe compositor layout output, never user
-    // actions. Match the goal coordinates exported by `hyprctl clients`.
-    std::string geometry;
+    geometry.clear();
     for (const auto& window : Desktop::windowState()->windows()) {
         if (!window->mapped() || window->isHidden())
             continue;
         const auto pos = window->position(Desktop::View::IGeometric::GEOMETRIC_GOAL);
         const auto size = window->size(Desktop::View::IGeometric::GEOMETRIC_GOAL);
-        geometry += std::format("{:x}:{},{},{},{};", reinterpret_cast<uintptr_t>(window.get()),
-                                static_cast<int>(pos.x), static_cast<int>(pos.y),
-                                static_cast<int>(size.x), static_cast<int>(size.y));
+        geometry.push_back({window.get(), window->m_workspace.get(), static_cast<int>(pos.x), static_cast<int>(pos.y),
+                            static_cast<int>(size.x), static_cast<int>(size.y)});
     }
-    if (geometry != lastGeometry) {
-        lastGeometry = std::move(geometry);
-        if (const auto& s2 = IPC::Socket2::sock())
-            s2->postEvent({"omaview", "geometry"});
+
+    // Changed rectangles only describe the windows the shell already knows, in
+    // the workspaces it knows them on. Anything else needs a full snapshot, as
+    // does the first frame: windows may have moved since the shell's query.
+    bool        snapshot = !geometryKnown || !std::ranges::equal(geometry, lastGeometry, SWindowGeometry::sameWindow);
+    std::string rects;
+    for (size_t i = 0; !snapshot && i < geometry.size(); ++i) {
+        const auto& now = geometry[i];
+        if (now == lastGeometry[i])
+            continue;
+        rects += std::format("{}[\"0x{:x}\",{},{},{},{}]", rects.empty() ? "" : ",", reinterpret_cast<uintptr_t>(now.window), now.x, now.y, now.w, now.h);
+        snapshot = rects.size() > MAX_RECTS;
     }
+    if (!snapshot && rects.empty())
+        return;
+
+    std::swap(geometry, lastGeometry);
+    geometryKnown = true;
+    if (const auto& s2 = IPC::Socket2::sock())
+        s2->postEvent({"omaview", snapshot ? "geometry" : "rects:[" + rects + "]"});
 }
 }
 
@@ -154,7 +187,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     listeners.emplace_back(Event::bus()->m_events.window.active.listen(
         [](PHLWINDOW, Desktop::eFocusReason) { routeKeyboard(); }));
     listeners.emplace_back(Event::bus()->m_events.render.pre.listen(
-        [](PHLMONITOR) { geometryChanged(); }));
+        [](PHLMONITOR monitor) { geometryChanged(monitor); }));
     for (const auto& monitor : State::monitorState()->monitors())
         watchMonitor(monitor);
     listeners.emplace_back(Event::bus()->m_events.monitor.added.listen(
@@ -162,7 +195,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     listeners.emplace_back(Event::bus()->m_events.monitor.removed.listen(
         [](PHLMONITOR monitor) { captureListeners.erase(monitor->m_id); }));
 
-    return {"omaview", "Native focus, geometry and overview captures for the Omaview shell", "turbinebmw", "1.1.4"};
+    return {"omaview", "Native focus, geometry and overview captures for the Omaview shell", "turbinebmw", "1.2.0"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
