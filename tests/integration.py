@@ -323,7 +323,8 @@ try:
     def window_corner():
         preview = next(p for p in observed()["previews"] if p["address"] == address)
         assert preview["capturing"] and preview["hasContent"] and preview["border"] > 0
-        return screenshot_pixel(preview["x"] + 3, preview["y"] + 3)
+        # Bottom right: the terminal's cursor is in the top left.
+        return screenshot_pixel(preview["x"] + preview["w"] - 4, preview["y"] + preview["h"] - 4)
 
     assert observed()["rounding"] == 0
     assert all(p["radius"] == 0 for p in observed()["previews"])
@@ -518,6 +519,21 @@ try:
     assert not (Path.home() / ".config/hypr").exists()
     print("PASS: close/reopen preserves focus and reuses the compiled companion; no Hyprland config installed", flush=True)
 
+    # Hyprland gives special workspaces no id. A window parked on one must not
+    # add a workspace to the overview or stop the real ones from being drawn.
+    assert compositor()["activewindow"]["address"] == selected
+    run("hyprctl", "dispatch", f"hl.dsp.window.move({{ workspace = 'special:parked', follow = false, window = 'address:{selected}' }})")
+    wait_for(lambda: any(w["name"] == "special:parked" for w in compositor()["workspaces"]))
+    shell("summon", "turbinebmw.omaview", '{"layout":"scrolling"}')
+    wait_for(lambda: observed()["nativeReady"] and observed()["opened"] and observed()["clients"])
+    parked = observed()
+    assert [v["id"] for v in parked["workspaceMotion"]["views"]] == [1, 2], parked["workspaceMotion"]
+    assert set(parked["clients"]) == {"1"}, list(parked["clients"])
+    shell("hide", "turbinebmw.omaview")
+    run("hyprctl", "dispatch", f"hl.dsp.window.move({{ workspace = '1', window = 'address:{selected}' }})")
+    wait_for(lambda: compositor()["activewindow"].get("address") == selected)
+    print("PASS: windows on special workspaces leave the overview's workspaces intact", flush=True)
+
     shell("summon", "turbinebmw.omaview", "{}")
     wait_for(lambda: observed()["opened"] and observed()["nativeReady"] and observed()["dock"])
     run("wtype", "search")
@@ -654,8 +670,8 @@ try:
         pointer_button("up")
         wait_for(lambda: not observed()["appMenu"]["appId"])
 
-    # The two pages. The workspaces take about three quarters of the screen,
-    # with the search bar under them; All apps swaps them for a full grid.
+    # The two pages. A workspace takes half of the screen by
+    # default, with the search bar under them; All apps swaps them for a full grid.
     def controls():
         return observed()["controls"]
 
@@ -667,7 +683,25 @@ try:
     settled_page("overview")
     layout = controls()
     front = next(w for w in observed()["wallpapers"] if w["workspace"] == observed()["workspace"])
-    assert front["h"] >= 800 * .6, front
+    assert abs(front["h"] - 400) <= 1 and abs(front["w"] - 640) <= 2, front
+    # Ctrl +/- resize the workspaces and Ctrl 0 goes back to the default.
+    def front_height():
+        return next(w for w in observed()["wallpapers"] if w["workspace"] == observed()["workspace"])["h"]
+    def ctrl_keys(*names):
+        keys = [part for name in names for part in ("-k", name)]
+        run("wtype", "-P", "Control_L", "-M", "ctrl", *keys, "-p", "Control_L", "-m", "ctrl")
+    ctrl_keys("minus", "minus")
+    wait_for(lambda: observed()["settings"]["overviewZoom"] == 0.4 and abs(front_height() - 320) <= 1)
+    ctrl_keys("equal")
+    wait_for(lambda: observed()["settings"]["overviewZoom"] == 0.45 and abs(front_height() - 360) <= 1)
+    ctrl_keys("0")
+    wait_for(lambda: observed()["settings"]["overviewZoom"] == 0.5 and abs(front_height() - 400) <= 1)
+    assert ipc("setting", "overviewZoom=9") == "0.75" and ipc("setting", "overviewZoom=0") == "0.2"
+    ctrl_keys("0")
+    wait_for(lambda: observed()["settings"]["overviewZoom"] == 0.5 and abs(front_height() - 400) <= 1)
+    settled_page("overview")
+    wait_for(lambda: not observed()["dockShown"])
+    pin_file.with_name("omaview.json").unlink(missing_ok=True)
     assert layout["workspaces"]["y"] + layout["workspaces"]["h"] <= layout["search"]["y"]
     assert 0 < 800 - layout["search"]["y"] - layout["search"]["h"] <= 40, "Search sits at the bottom edge"
     assert not observed()["dockShown"]
@@ -953,6 +987,14 @@ try:
     wait_for(lambda: not observed()["desktopDocks"][0]["overlapped"] and not observed()["desktopDocks"][0]["tucked"])
     run("hyprctl", "dispatch", f"hl.dsp.window.move({{ x = 500, y = 590, {sel} }})")
     wait_for(lambda: observed()["desktopDocks"][0]["overlapped"] and observed()["desktopDocks"][0]["tucked"])
+    # On a special workspace it counts only while that workspace is shown.
+    run("hyprctl", "dispatch", f"hl.dsp.window.move({{ workspace = 'special:over', follow = false, {sel} }})")
+    wait_for(lambda: not observed()["desktopDocks"][0]["overlapped"])
+    run("hyprctl", "dispatch", "hl.dsp.workspace.toggle_special('over')")
+    wait_for(lambda: observed()["desktopDocks"][0]["overlapped"] and observed()["desktopDocks"][0]["tucked"])
+    run("hyprctl", "dispatch", "hl.dsp.workspace.toggle_special('over')")
+    wait_for(lambda: not observed()["desktopDocks"][0]["overlapped"])
+    run("hyprctl", "dispatch", f"hl.dsp.window.move({{ workspace = '9', {sel} }})")
     run("hyprctl", "dispatch", f"hl.dsp.window.float({{ action = 'disable', {sel} }})")
     run("hyprctl", "dispatch", f"hl.dsp.window.move({{ workspace = '{home}', follow = false, {sel} }})")
     wait_for(lambda: not observed()["desktopDocks"][0]["tucked"])
@@ -1020,7 +1062,7 @@ try:
     assert saved["desktopDockMargin"] == 30 and saved["desktopDockIconSize"] == 50
     assert saved["desktopDockBorder"] is False and saved["dockBackground"] == "app" and saved["dockOpacity"] == 1
     assert saved["dockSpacing"] == 20 and saved["dockPadding"] == 0
-    assert observed()["settings"] == {"overviewBackground": "transparent", "overviewOpacity": 0.65,
+    assert observed()["settings"] == {"overviewBackground": "transparent", "overviewZoom": 0.5, "overviewOpacity": 0.65,
                                       "desktopDock": True, "desktopDockPosition": "bottom",
                                       "desktopDockVisibility": "always", "desktopDockMargin": 30,
                                       "desktopDockIconSize": 50, "desktopDockBorder": False, "dockBackground": "app",
@@ -1051,7 +1093,8 @@ try:
 
     click({"x": 19, "y": 549, "w": 2, "h": 2}, 273)
     wait_for(lambda: overview_menu()["source"] == "overviewBackground")
-    assert [a["label"] for a in overview_menu()["actions"]] == ["Background", "Opacity", "Reset to defaults"]
+    assert [a["label"] for a in overview_menu()["actions"]] == ["Size", "Background", "Opacity", "Reset to defaults"]
+    assert overview_row("Size")["value"] == "50%"
     assert overview_row("Background")["value"] == "transparent" and overview_row("Opacity")["value"] == "65%"
     overview_menu_press("Opacity", "dec")
     wait_for(lambda: observed()["settings"]["overviewOpacity"] == 0.6 and overview_row("Opacity")["value"] == "60%")
