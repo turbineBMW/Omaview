@@ -49,7 +49,12 @@ end)
 Run `hyprctl reload`, then `hyprctl configerrors` to check the config.
 You can also run the `omarchy-shell` command above directly.
 
-The first open builds and loads a small native Hyprland companion. Standard
+Omaview uses a small native Hyprland companion, compiled for the version of
+Hyprland you run. The first time, and after each Hyprland update, a
+notification offers to **Rebuild** it. That takes a few seconds, and it loads
+right away without a restart. Opening Omaview first builds it too. If Hyprland
+was updated while you were logged in, a notification offers to log out instead,
+since a running session can't load a companion built for another version. Standard
 Omarchy includes the build dependencies; there's no separate Hyprpm setup.
 After an update that changes the companion, restart your Hyprland session.
 
@@ -71,10 +76,12 @@ to restore the originals.
 ## Workspaces
 
 With Hyprland's scrolling layout, the current workspace sits in the center,
-with neighboring workspaces peeking in above and below. Other layouts get a
-compact strip of workspace thumbnails.
+about three quarters of the screen high, with neighboring workspaces peeking in
+above and below. Other layouts put the workspaces side by side with the current
+one in the center. The search bar and **All apps** sit underneath.
 
-- Click or tap a window to focus it and close the overview. Middle-click closes it.
+- Click or tap a window to focus it and close the overview. Middle-click it, or press
+  its **×**, to close it.
 - Click a workspace to switch to it without leaving the overview.
 - On a touchscreen, swipe with one finger over the workspaces. In the scrolling
   layout, swipe up/down to switch workspaces and left/right to scroll through
@@ -85,7 +92,9 @@ compact strip of workspace thumbnails.
   the arrow chips on the edges of the current workspace to scroll to them.
 - **Ctrl+Up/Down** switches workspaces. Moving past the last occupied one gives
   you an empty workspace.
-- **Ctrl+Left/Right** moves focus between windows using the current layout.
+- **Ctrl+Left/Right** moves focus between windows using the current layout. While
+  the workspaces are showing, the arrow keys do all of this without Ctrl, and
+  **Enter** closes the overview.
 
 Your usual Hyprland shortcuts still work, so you can move, resize, or rearrange
 windows while the overview is open. Previews are live, including windows on
@@ -95,9 +104,18 @@ other workspaces.
 
 ## Apps, menus, and the dock
 
-Type to search apps and Omarchy menu entries together. Use the arrow keys and
-**Enter** to choose one. Your Omarchy menu extensions show up here too.
-**Esc** clears the search, backs out of a menu, then closes the overview.
+**All apps** (or **Tab**) replaces the workspaces with a full page of your apps and
+the Omarchy menus. The **×** in its corner, **Tab** or **Esc** goes back.
+
+Type at any time to search apps and Omarchy menu entries together. Use the arrow
+keys and **Enter** to choose one. Your Omarchy menu extensions show up here too.
+**Esc** clears the search, backs out of a menu, leaves the apps, then closes the
+overview.
+
+On a touchscreen, tap the search bar to search. With the
+`turbinebmw.tablet` plugin in tablet mode that also brings up its
+on-screen keyboard. Hold a finger on an app, a dock icon, the dock's padding or
+empty space for what a right-click does.
 
 ![Browsing Omarchy menus in Omaview](docs/omarchy-menus.gif)
 
@@ -107,7 +125,8 @@ the end of the grid opens your hidden apps; right-click one and choose
 **Unhide app** to restore it. Hidden apps stay out of the main grid and normal
 search. Hiding an app leaves its dock pin and running windows alone.
 
-The dock holds pinned apps followed by anything else that's running.
+The dock is at the bottom of the All apps page. It holds pinned apps followed by
+anything else that's running.
 
 - **Click** to launch an app (pulsing its icon while it starts) or focus its
   windows; click again to cycle through them. Minimized windows parked on
@@ -116,7 +135,7 @@ The dock holds pinned apps followed by anything else that's running.
 - **Middle-click** to open a new instance.
 - **Right-click** to open a menu with **Pin to dock** or **Unpin from dock**,
   **New window** and **Quit** (for running apps), and **Change icon…**.
-  Right-click the dock's padding to show or hide the dock on the desktop.
+  Right-click the dock's padding to choose how it shows on the desktop.
 - **Drag** pinned icons to reorder them. Press Esc or drop outside the pinned
   section to cancel.
 - **Scroll** over the dock to switch workspaces.
@@ -152,18 +171,26 @@ change too.
 ### Dock on the desktop
 
 The dock can also stay on the desktop while the overview is closed: a smaller
-copy along any screen edge, reserving space in `always` mode or auto-hiding in
-`first-app` and `hidden` modes. It launches, focuses, restores minimized
+copy along any screen edge. It launches, focuses, restores minimized
 windows, and cycles apps, shows running dots and tooltips, reorders pins by
 dragging, switches workspaces on scroll, and has the same right-click menu.
-When positioned at the bottom and visible, opening the overview grows the
-overview's dock out of it.
+It steps aside while the overview is open.
 
-If Omarchy's built-in dock (`omarchy.dock`) is also active, disable it with
-`omarchy plugin disable omarchy.dock` so only Omaview's desktop dock is shown.
+Its visibility has four settings:
 
-It is off by default. Right-click the dock's padding and choose **Show dock on
-desktop**, add the menu entry above, or run:
+- `always`: always shown, with space reserved so windows never cover it
+- `intellihide`: shown until a window overlaps it, then hidden until the
+  pointer reaches its edge
+- `autohide`: hidden until the pointer reaches its edge
+- `off`: no desktop dock
+
+If Omarchy's built-in dock is also on, turn it off with
+`omarchy dock visibility off` so only Omaview's desktop dock is shown. That
+keeps its app grid (**Super+Alt+Space**), which
+`omarchy plugin disable omarchy.dock` removes too.
+
+It is off by default. Right-click the padding of the dock on the All apps page and step
+**Desktop dock** to a mode, add the menu entry above, or run:
 
 ```bash
 omarchy-shell shell call turbinebmw.omaview desktopDock on    # on, off, toggle, or '' to query
@@ -177,7 +204,7 @@ read or set with `omarchy-shell shell call turbinebmw.omaview setting 'key=value
 (a bare key reads it).
 
 Right-clicking the desktop dock's padding opens a settings panel that stays
-open while you adjust it: switches for **Show on desktop** and **Border**,
+open while you adjust it: a switch for **Border**,
 **‹ ›** to cycle **Position**, **Visibility** and **Background**, and
 **− value +** steppers for **Opacity**, **Icon size**, **Margin**, **Spacing**
 and **Padding** (hold a button to repeat). Changes apply and save as you click.
@@ -190,18 +217,20 @@ and **theme** while the theme sets its own background alpha.
 | `overviewBackground` | `"transparent"` | Shared background mode for the overview and both docks: `"transparent"` (uses `overviewOpacity` and `dockOpacity`, letting Hyprland's blur show through), `"solid"` (opaque theme background for the overview and docks), or `"auto"` (solid while `power-profiles-daemon` is in `power-saver`, transparent otherwise) |
 | `overviewOpacity` | `0.65` | Opacity of the overview backdrop while `overviewBackground` is `"transparent"`, 0 to 1 |
 | `desktopDockPosition` | `"bottom"` | Screen edge for the desktop dock: `"bottom"`, `"left"`, `"right"`, or `"top"` |
-| `desktopDockVisibility` | `"always"` | When the desktop dock stays out: `"always"` (reserves space), `"first-app"` (stays out on empty workspaces, auto-hides once a window opens), or `"hidden"` (auto-hides until the pointer reaches its edge) |
+| `desktopDockVisibility` | `"always"` | `"always"`, `"intellihide"`, `"autohide"` or `"off"`, as above. Choosing `"off"` saves `desktopDock` as `false` and keeps the last mode for when it is turned on again. The older `"first-app"` and `"hidden"` still work, as `"intellihide"` and `"autohide"` |
 | `desktopDockMargin` | `14` | Gap between the desktop dock and the screen edge, in style units |
-| `desktopDockIconSize` | `35` | Icon size on the desktop, in style units (the overview uses 44); the overview dock scales up from it |
+| `desktopDockIconSize` | `35` | Icon size on the desktop, in style units (the All apps page uses 44) |
 | `desktopDockBorder` | `true` | Outline around the desktop dock |
-| `dockBackground` | `"theme"` | Color behind both docks: `"theme"` uses the theme's `[omaview]` `dock-background` (below) and falls back to the bar's color, `"bar"` always uses the bar's, `"app"` the theme's base app background |
-| `dockOpacity` | `0.85` | Opacity of both docks while `overviewBackground` is `"transparent"`, 0 to 1 (layered on top of the backdrop in the overview); ignored while a theme `-alpha` key or the bar's own transparency applies (see below) |
-| `dockSpacing` | `6` | Gap between icons, in style units |
+| `dockBackground` | `"theme"` | Color behind the desktop dock: `"theme"` uses the theme's `[omaview]` `dock-background` (below) and falls back to the bar's color, `"bar"` always uses the bar's, `"app"` the theme's base app background |
+| `dockOpacity` | `0.85` | Opacity of the desktop dock while `overviewBackground` is `"transparent"`, 0 to 1; ignored while a theme `-alpha` key or the bar's own transparency applies (see below) |
+| `dockSpacing` | `6` | Gap between icons, in style units; the overview uses at most 10 |
 | `dockPadding` | `10` | Space between the icons and the dock's edge, in style units; the cross-axis gets 60% of it |
 
 Spacing and padding are set at the overview's size and shared by both docks,
-so the desktop dock shows them scaled by its icon size and the overview's dock
-still grows out of it exactly.
+so the desktop dock shows them scaled by its icon size.
+
+The dock on the All apps page is the same light glass as its search bar. A
+theme's `dock-background` and `dock-border` keys (below) override this.
 
 Style units follow the shell's spacing scale, like the rest of Omaview.
 

@@ -123,6 +123,12 @@ def ipc(method, arg=""):
     return shell("call", "turbinebmw.omaview", method, arg)
 
 
+def plugin_loaded():
+    # omarchy-shell exits non-zero until the plugin has loaded.
+    return subprocess.run(["omarchy-shell", "shell", "call", "turbinebmw.omaview", "ping", ""], env=env,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout.strip() == "ok"
+
+
 def observed():
     return json.loads(ipc("status"))
 
@@ -219,9 +225,34 @@ try:
     installed = Path.home() / ".config/omarchy/plugins/turbinebmw.omaview"
     assert (installed / "Navigation.js").is_file()
     run("omarchy", "plugin", "validate", str(installed))
-    wait_for(lambda: ipc("ping") == "ok", timeout=15)
+    # omarchy-shell exits non-zero until the plugin has loaded.
+    wait_for(lambda: subprocess.run(["omarchy-shell", "shell", "call", "turbinebmw.omaview", "ping", ""], env=env,
+             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout.strip() == "ok", timeout=15)
+    if os.environ.get("OMAVIEW_BENCHMARK"):
+        ipc("rebuildNative")
+        wait_for(lambda: observed()["nativeReady"], timeout=30)
+        assert not observed()["opened"]
     run("wtype", "-M", "logo", "-k", "space", "-m", "logo")
     wait_for(lambda: observed()["opened"] and observed()["nativeReady"] and observed()["clients"], timeout=30)
+    wait_for(lambda: observed()["timing"]["firstFrameMs"] >= 0)
+    print("Initial open", observed()["timing"], flush=True)
+    if os.environ.get("OMAVIEW_BENCHMARK"):
+        import statistics
+        samples = []
+        for _ in range(15):
+            shell("hide", "turbinebmw.omaview")
+            time.sleep(.2)
+            shell("summon", "turbinebmw.omaview", "{}")
+            wait_for(lambda: observed()["timing"]["previewsReadyMs"] >= 0)
+            sample = observed()
+            assert sample["timing"]["firstFrameMs"] >= 0
+            assert any(p["capturing"] for p in sample["previews"])
+            assert all(p["hasContent"] for p in sample["previews"] if p["capturing"])
+            samples.append(sample["timing"])
+        for key in samples[0]:
+            values = [sample[key] for sample in samples]
+            print(key, values, "median", statistics.median(values), flush=True)
+        sys.exit(0)
     cache_root = Path.home() / ".cache/omaview"
     artifacts = list(cache_root.rglob("omaview-*.so"))
     assert len(artifacts) == 1
@@ -232,6 +263,10 @@ try:
     wait_for(matches_focus)
     print("PASS: actual plugin install, enable, keybind, and automatic build with an empty home/cache", flush=True)
 
+    # A full-width column in front leaves its neighbor just off the desktop
+    # and, at the overview's scale, inside the overview.
+    run("hyprctl", "eval", 'hl.config({ general = { gaps_out = 0 } }) hl.dispatch(hl.dsp.layout("colresize 1.0"))')
+    time.sleep(.6)
     original = compositor()
     mon = next(m for m in original["monitors"] if m["focused"])
     offscreen = {c["address"] for c in original["clients"]
@@ -253,13 +288,17 @@ try:
     width, height = map(int, size.split())
     previews = [p for p in observed()["previews"] if p["address"] in visible_offscreen]
     sample = max(previews, key=lambda p: min(width - 100, p["x"] + p["w"]) - max(100, p["x"]))
-    x = int((max(100, sample["x"]) + min(width - 100, sample["x"] + sample["w"])) / 2)
+    x = int(min(width - 100, sample["x"] + sample["w"])) - 12  # Clear of the fade at the view's edge.
     y = int(sample["y"] + sample["h"] * .35)
     client = next(c for c in current["clients"] if c["address"] == sample["address"])
     expected = bytes.fromhex(colors[client["class"].removeprefix("omaview-test-")])
     actual = pixels[(y * width + x) * 3:(y * width + x) * 3 + 3]
-    assert len(actual) == 3 and all(abs(a - b) < 12 for a, b in zip(actual, expected)), (actual.hex(), expected.hex())
+    # Unfocused windows are slightly translucent; the test colors differ by far more.
+    assert len(actual) == 3 and all(abs(a - b) < 24 for a, b in zip(actual, expected)), (actual.hex(), expected.hex())
     print("PASS: offscreen desktop windows have visible preview pixels without moving focus or layout; clipped captures stop", flush=True)
+    run("hyprctl", "eval", 'hl.dispatch(hl.dsp.layout("colresize 0.5"))')
+    run("hyprctl", "reload")
+    time.sleep(.6)
 
     def screenshot_pixel(x, y):
         shot = subprocess.check_output(["grim", "-t", "ppm", "-"], env=env)
@@ -328,6 +367,7 @@ try:
     wait_focus_change(before)
     print("PASS: Ctrl navigation and ordinary compositor bindings", flush=True)
 
+    prior_updates = observed()["updates"]
     run("hyprctl", "dispatch", 'hl.dsp.layout("colresize -0.1")')
     def matches_geometry():
         data = compositor()
@@ -338,8 +378,44 @@ try:
         return client and (client["x"], client["y"], client["w"], client["h"]) == (
             actual["at"][0] - mon["x"], actual["at"][1] - mon["y"], *actual["size"])
     wait_for(matches_geometry)
+    wait_for(lambda: observed()["updates"]["patches"] > prior_updates["patches"])
     print("PASS: native geometry updates without per-binding callbacks", flush=True)
 
+    # Alternate sizes across successive renders and finish at a new size.
+    # Every preview must settle at its compositor position, including windows
+    # moved indirectly by the scrolling layout.
+    before_burst = observed()["updates"]
+    original_width = compositor()["activewindow"]["size"][0]
+    for delta in ["+0.05", "-0.05"] * 5 + ["+0.05"]:
+        run("hyprctl", "dispatch", f'hl.dsp.layout("colresize {delta}")')
+        time.sleep(.016)
+    assert compositor()["activewindow"]["size"][0] != original_width
+    def all_geometry_matches():
+        actual = compositor()
+        mon = next(m for m in actual["monitors"] if m["focused"])
+        rows = {c["address"]: c for c in observed()["clients"]["1"]}
+        for c in actual["clients"]:
+            if c["workspace"]["id"] != 1 or c["hidden"] or not c["mapped"]:
+                continue
+            row = rows.get(c["address"])
+            if not row or (row["x"], row["y"], row["w"], row["h"]) != (
+                    c["at"][0] - mon["x"], c["at"][1] - mon["y"], *c["size"]):
+                return False
+        return True
+    wait_for(all_geometry_matches)
+    after_burst = observed()["updates"]
+    patches = after_burst["patches"] - before_burst["patches"]
+    snapshots = after_burst["snapshots"] - before_burst["snapshots"]
+    assert patches > 1 and patches > snapshots, (patches, snapshots)
+    print(f"PASS: resize burst settled with {patches} patches and {snapshots} full queries", flush=True)
+
+    def clear_search():
+        # The search's results cover the workspaces, which only slide in view.
+        run("wtype", "-k", "Escape")
+        wait_for(lambda: observed()["page"] == "overview" and observed()["filter"] == "")
+        time.sleep(.3)
+
+    clear_search()
     settled_workspace_y = next(v for v in observed()["workspaceMotion"]["views"] if v["active"])["y"]
 
     def collect_workspace_motion(workspace, direction):
@@ -359,10 +435,13 @@ try:
         positions = [m["position"] for m in frames]
         assert all((b - a) * direction >= 0 for a, b in zip(positions, positions[1:])), positions
         assert abs(positions[-1] - positions[0]) > .01
-        assert all(m["duration"] == 220 for m in frames)
+        assert all(m["duration"] == 180 for m in frames)
         assert all({v["id"] for v in m["views"]} == {1, 2} for m in frames)
         active = next(v for v in frames[-1]["views"] if v["active"])
         assert active["id"] == workspace and active["y"] == settled_workspace_y
+        assert frames[-1]["frames"] >= 2
+        print("Workspace slide", frames[-1]["frames"], "frames, largest swap gap",
+              frames[-1]["maxGapMs"], "ms", flush=True)
         return frames
 
     run("wtype", "-M", "ctrl", "-k", "Down", "-m", "ctrl")
@@ -371,15 +450,16 @@ try:
     for _ in range(3):
         run("wtype", "-M", "ctrl", "-k", "Down", "-m", "ctrl")
     run("wtype", "q")
-    wait_for(lambda: observed()["filter"] == "zzzzq")
+    wait_for(lambda: observed()["filter"] == "q")
     assert observed()["workspace"] == 2
     assert max(w["id"] for w in compositor()["workspaces"]) == 2
+    clear_search()
     run("wtype", "-M", "ctrl", "-k", "Up", "-m", "ctrl")
     upward = collect_workspace_motion(1, -1)
     print("PASS: native workspace navigation and a single trailing empty workspace", flush=True)
     assert next(v for v in downward[0]["views"] if v["id"] == 1)["y"] > next(v for v in downward[-1]["views"] if v["id"] == 1)["y"]
     assert next(v for v in upward[0]["views"] if v["id"] == 1)["y"] < next(v for v in upward[-1]["views"] if v["id"] == 1)["y"]
-    print("PASS: workspace previews slide both directions with intermediate frames and the shared 220 ms timing", flush=True)
+    print("PASS: workspace previews slide both directions with intermediate frames and the 180 ms timing", flush=True)
 
     # Reverse while moving. Hyprland switches immediately; presentation
     # continues from its current position instead of jumping to either end.
@@ -419,7 +499,7 @@ try:
     run("wtype", "-M", "ctrl", "-k", "Left", "-m", "ctrl")
     wait_focus_change(before)
     run("wtype", "d")
-    wait_for(lambda: observed()["filter"] == "zzzzqd")
+    wait_for(lambda: observed()["filter"] == "d")
     print("PASS: dwindle navigation uses the actual layout without configuration helpers", flush=True)
 
     selected = compositor()["activewindow"]["address"]
@@ -488,7 +568,14 @@ try:
     print("PASS: Ctrl+A launches an unstarted pinned app and closes the overview", flush=True)
 
     shell("summon", "turbinebmw.omaview", "{}")
-    wait_for(lambda: observed()["opened"] and observed()["nativeReady"] and observed()["dockSlots"])
+    assert not observed()["dockShown"], "The workspaces page has no dock"
+    run("wtype", "-k", "Tab")
+    wait_for(lambda: observed()["page"] == "apps" and observed()["dockShown"])
+    time.sleep(.3)
+    # Slots persist while hidden. Wait for the new layer to receive a frame
+    # before using its coordinates for virtual pointer input.
+    wait_for(lambda: observed()["panelVisible"] and observed()["timing"]["firstFrameMs"] >= 0
+             and observed()["dockSlots"])
     def pinned_order():
         return [d["appId"] for d in observed()["dock"] if d["pinned"]]
 
@@ -567,7 +654,52 @@ try:
         pointer_button("up")
         wait_for(lambda: not observed()["appMenu"]["appId"])
 
+    # The two pages. The workspaces take about three quarters of the screen,
+    # with the search bar under them; All apps swaps them for a full grid.
+    def controls():
+        return observed()["controls"]
+
+    def settled_page(page):
+        wait_for(lambda: observed()["page"] == page)
+        time.sleep(.3)
+
+    run("wtype", "-k", "Tab")
+    settled_page("overview")
+    layout = controls()
+    front = next(w for w in observed()["wallpapers"] if w["workspace"] == observed()["workspace"])
+    assert front["h"] >= 800 * .6, front
+    assert layout["workspaces"]["y"] + layout["workspaces"]["h"] <= layout["search"]["y"]
+    assert 0 < 800 - layout["search"]["y"] - layout["search"]["h"] <= 40, "Search sits at the bottom edge"
+    assert not observed()["dockShown"]
+    assert layout["close"] is None and observed()["gridSlots"] == []
+    click(layout["allApps"])
+    settled_page("apps")
+    apps = controls()
+    assert apps["workspaces"] is None and apps["allApps"] is None and apps["search"]["y"] < 100
+    tiles = observed()["gridSlots"]
+    assert min(t["y"] for t in tiles) >= apps["search"]["y"] + apps["search"]["h"]
+    dock = observed()
+    dock_top = min(d["y"] for d in dock["dockSlots"])
+    assert 560 < max(t["y"] + t["h"] for t in tiles) <= dock_top, "The grid must fill the page down to the dock"
+    assert dock["dockShown"] and dock["dockRadius"] == dock["dockHeight"] / 2
+    assert dock["theme"]["dockBackgroundAlpha"] == .09
+    click(apps["close"])
+    settled_page("overview")
+    assert controls() == layout and observed()["opened"]
+    click(layout["search"])
+    settled_page("apps")
+    assert not observed()["touchKeyboard"], "A mouse click must not summon the on-screen keyboard"
+    run("wtype", "zzz")
+    wait_for(lambda: observed()["filter"] == "zzz")
+    for page in ("apps", "overview"):
+        run("wtype", "-k", "Escape")
+        settled_page(page)
+        assert observed()["filter"] == "" and observed()["opened"]
+    print("PASS: large overview, bottom search bar, All apps page and its close button", flush=True)
+
     test_app = "omaview-dock-two"
+    run("wtype", "-k", "Tab")
+    settled_page("apps")
     slot = next(d for d in pinned_slots() if d["key"] == test_app)
     click(slot, 273)
     wait_for(lambda: observed()["appMenu"]["appId"] == test_app)
@@ -579,6 +711,8 @@ try:
     menu_action("pin")
     wait_for(lambda: test_app not in pinned_order())
 
+    run("wtype", "-k", "Tab")
+    settled_page("overview")
     run("wtype", "Omaview Dock two")
     wait_for(lambda: len(observed()["gridSlots"]) == 1)
     tile = observed()["gridSlots"][0]
@@ -600,6 +734,9 @@ try:
     assert observed()["rows"] == [], "Hidden apps must be excluded from normal search"
     assert test_app in pinned_order(), "Hiding a launcher tile must preserve dock pins"
     run("wtype", "-k", "Escape")
+    assert observed()["page"] == "overview", "Clearing a typed search returns to the workspaces"
+    run("wtype", "-k", "Tab")
+    wait_for(lambda: observed()["page"] == "apps")
     assert observed()["rows"][-1]["label"] == "Hidden"
     assert all(r["appId"] != test_app for r in observed()["rows"])
     # Keyboard navigation reaches the final tile even when the grid must scroll.
@@ -728,7 +865,7 @@ try:
 
     press_in_dock(padding_point(), 273)
     wait_for(lambda: desktop_menu()["source"] == "desktopBackground")
-    assert [a["label"] for a in desktop_menu()["actions"]] == ["Show on desktop", "Position", "Visibility", "Border",
+    assert [a["label"] for a in desktop_menu()["actions"]] == ["Position", "Visibility", "Border",
                                                                 "Background", "Opacity", "Icon size", "Margin",
                                                                 "Spacing", "Padding", "Reset to defaults"]
     assert row_value("Position") == "bottom" and row_value("Visibility") == "always"
@@ -747,6 +884,11 @@ try:
     wait_for(lambda: saved_settings() == {
         "desktopDock": True, "desktopDockMargin": 16, "desktopDockIconSize": 33, "dockOpacity": 0.8,
         "dockBackground": "bar", "desktopDockBorder": False})
+    # Stepping through "off" keeps the panel, so the dock can be turned on again.
+    menu_press("Visibility", "dec")
+    wait_for(lambda: observed()["settings"]["desktopDock"] is False and row_value("Visibility") == "off")
+    menu_press("Visibility", "inc")
+    wait_for(lambda: observed()["settings"]["desktopDock"] is True and row_value("Visibility") == "always")
     menu_press("Reset to defaults", "row")
     wait_for(lambda: saved_settings() == {"desktopDock": True})
     wait_for(lambda: row_value("Margin") == "14" and desktop_menu()["source"] == "desktopBackground")
@@ -786,20 +928,42 @@ try:
     assert ipc("setting", "desktopDockPosition=bottom") == '"bottom"'
     wait_for(lambda: observed()["desktopDocks"][0]["position"] == "bottom" and dock_layer()["w"] > dock_layer()["h"])
 
-    # Auto-hide visibility: "first-app" tucks on an occupied workspace with
-    # exclusiveZone 0, reveals on edge hover, and stays out on an empty workspace.
+    # Visibility: "intellihide" tucks while a window overlaps the dock, with
+    # exclusiveZone 0, reveals on edge hover, and stays out when nothing does.
     pointer_move(640, 200)
-    assert ipc("setting", "desktopDockVisibility=first-app") == '"first-app"'
+    assert ipc("setting", "desktopDockVisibility=intellihide") == '"intellihide"'
     wait_for(lambda: observed()["desktopDocks"][0]["exclusiveZone"] == 0 and observed()["desktopDocks"][0]["tucked"])
     # Touch the bottom screen edge to reveal the tucked dock.
     pointer_move(640, 799)
     wait_for(lambda: observed()["desktopDocks"][0]["revealed"] and not observed()["desktopDocks"][0]["tucked"])
     pointer_move(640, 200)
     wait_for(lambda: observed()["desktopDocks"][0]["tucked"])
-    # Switch to an empty workspace: "first-app" comes out automatically; "hidden" tucks.
+    # Switch to an empty workspace: "intellihide" comes out; "autohide" tucks.
     run("hyprctl", "dispatch", "hl.dsp.focus({ workspace = '9' })")
     wait_for(lambda: not observed()["desktopDocks"][0]["autohide"] and not observed()["desktopDocks"][0]["tucked"])
-    assert ipc("setting", "desktopDockVisibility=hidden") == '"hidden"'
+    # A floating window hides the dock only while it reaches into its place.
+    floater = next(w["address"] for d in observed()["dock"] if d["appId"] == "omaview-dock-launch" for w in d["windows"])
+    home = next(c["workspace"]["id"] for c in compositor()["clients"] if c["address"] == floater)
+    sel = f"window = 'address:{floater}'"
+    run("hyprctl", "dispatch", f"hl.dsp.window.move({{ workspace = '9', {sel} }})")
+    wait_for(lambda: observed()["desktopDocks"][0]["overlapped"] and observed()["desktopDocks"][0]["tucked"])
+    run("hyprctl", "dispatch", f"hl.dsp.window.float({{ action = 'enable', {sel} }})")
+    run("hyprctl", "dispatch", f"hl.dsp.window.resize({{ x = 300, y = 200, {sel} }})")
+    run("hyprctl", "dispatch", f"hl.dsp.window.move({{ x = 100, y = 100, {sel} }})")
+    wait_for(lambda: not observed()["desktopDocks"][0]["overlapped"] and not observed()["desktopDocks"][0]["tucked"])
+    run("hyprctl", "dispatch", f"hl.dsp.window.move({{ x = 500, y = 590, {sel} }})")
+    wait_for(lambda: observed()["desktopDocks"][0]["overlapped"] and observed()["desktopDocks"][0]["tucked"])
+    run("hyprctl", "dispatch", f"hl.dsp.window.float({{ action = 'disable', {sel} }})")
+    run("hyprctl", "dispatch", f"hl.dsp.window.move({{ workspace = '{home}', follow = false, {sel} }})")
+    wait_for(lambda: not observed()["desktopDocks"][0]["tucked"])
+    # "off" removes the dock and keeps the mode for the next time it is on;
+    # the older names still work.
+    assert ipc("setting", "desktopDockVisibility=off") == '"off"'
+    wait_for(lambda: not observed()["desktopDocks"] and dock_layer() is None)
+    assert ipc("desktopDock", "on") == "on" and ipc("setting", "desktopDockVisibility") == '"intellihide"'
+    assert ipc("setting", "desktopDockVisibility=first-app") == '"intellihide"'
+    wait_for(lambda: observed()["desktopDocks"] and dock_layer() is not None)
+    assert ipc("setting", "desktopDockVisibility=hidden") == '"autohide"'
     wait_for(lambda: observed()["desktopDocks"][0]["autohide"] and observed()["desktopDocks"][0]["tucked"])
     assert ipc("setting", "desktopDockVisibility=always") == '"always"'
     wait_for(lambda: observed()["desktopDocks"][0]["exclusiveZone"] > 0 and not observed()["desktopDocks"][0]["tucked"])
@@ -828,15 +992,13 @@ try:
     wait_for(lambda: next(m for m in compositor()["monitors"] if m["focused"])["activeWorkspace"]["id"] == 1)
     print("PASS: dock positions, auto-hide visibility, minimized restore, and running app Quit/New window actions work", flush=True)
 
+    # Sample the actual desktop. The test wallpaper symlink supplies preview
+    # images, but there may be no wallpaper daemon behind a gap in the layout.
+    sample_x, sample_y = 20, 420
+    behind_color = screenshot_pixel(sample_x, sample_y)
     shell("summon", "turbinebmw.omaview", "{}")
     wait_for(lambda: observed()["panelVisible"])
-    scales = []
-    deadline = time.monotonic() + 1
-    while time.monotonic() < deadline:
-        scales.append(observed()["dockScale"])
-        if scales[-1] == 1 and len(scales) > 1:
-            break
-    assert min(scales) < 1 and scales[-1] == 1 and all(b >= a for a, b in zip(scales, scales[1:])), scales
+    assert not observed()["dockShown"], "The desktop dock must not bring the overview's dock up"
     # Margin, icon size, border and colors come from omaview.json and apply live.
     assert ipc("setting", "desktopDockMargin") == "14" and ipc("setting", "desktopDockIconSize") == "35"
     assert ipc("setting", "desktopDockMargin=30") == "30" and ipc("setting", "desktopDockIconSize=50") == "50"
@@ -885,11 +1047,6 @@ try:
     def overview_row(label):
         return next(row for row in overview_menu()["actions"] if row["label"] == label)
 
-    sample_x, sample_y = 20, 420
-    behind = next((c for c in compositor()["clients"]
-                   if c["workspace"]["id"] == 1 and c["at"][0] <= sample_x < c["at"][0] + c["size"][0]
-                   and c["at"][1] <= sample_y < c["at"][1] + c["size"][1]), None)
-    behind_color = bytes.fromhex(colors[behind["class"].removeprefix("omaview-test-")]) if behind else wallpaper_color
     solid_color = bytes.fromhex("101315")
 
     click({"x": 19, "y": 549, "w": 2, "h": 2}, 273)
@@ -901,10 +1058,11 @@ try:
     assert ipc("setting", "overviewOpacity=0") == "0"
     wait_for(lambda: observed()["theme"]["overviewBackgroundAlpha"] == 0)
     time.sleep(.15)
-    assert close_color(screenshot_pixel(sample_x, sample_y), behind_color), "Transparent overview at 0% opacity must not draw an opaque backdrop"
+    transparent = screenshot_pixel(sample_x, sample_y)
+    assert close_color(transparent, behind_color), (transparent.hex(), behind_color.hex())
     overview_menu_press("Background", "inc")
     wait_for(lambda: observed()["settings"]["overviewBackground"] == "solid"
-             and observed()["theme"]["dockBackgroundAlpha"] == 1
+             and observed()["theme"]["dockBackgroundAlpha"] == .09
              and observed()["theme"]["desktopDockBackgroundAlpha"] == 1
              and overview_row("Background")["value"] == "solid"
              and overview_row("Opacity")["value"] == "solid"
@@ -918,12 +1076,12 @@ try:
              and observed()["theme"]["solidBackground"] == observed()["theme"]["powerSaver"])
     auto_solid = observed()["theme"]["powerSaver"]
     assert observed()["theme"]["overviewBackgroundAlpha"] == (1 if auto_solid else 0)
-    assert observed()["theme"]["dockBackgroundAlpha"] == (1 if auto_solid else 0.85)
+    assert observed()["theme"]["dockBackgroundAlpha"] == .09
     assert observed()["theme"]["desktopDockBackgroundAlpha"] == (1 if auto_solid else 0.85)
     overview_menu_press("Reset to defaults", "row")
     wait_for(lambda: observed()["settings"]["overviewBackground"] == "transparent"
              and observed()["settings"]["overviewOpacity"] == 0.65
-             and observed()["theme"]["dockBackgroundAlpha"] == 0.85
+             and observed()["theme"]["dockBackgroundAlpha"] == .09
              and observed()["theme"]["desktopDockBackgroundAlpha"] == 0.85
              and overview_menu()["source"] == "overviewBackground")
     wait_for(lambda: saved_settings() == {"desktopDock": True})
@@ -938,7 +1096,7 @@ try:
     assert ipc("desktopDock", "off") == "off"
     wait_for(lambda: not observed()["desktopDocks"] and dock_layer() is None)
     wait_for(lambda: saved_settings() == {"desktopDock": False})
-    print("PASS: the overview dock scales up from the desktop dock on open; the setting toggles off again", flush=True)
+    print("PASS: the overview opens without a dock; the desktop dock setting toggles off again", flush=True)
 
     # Restart only this test shell to prove the saved order is loaded from disk.
     shell_process.terminate()
@@ -950,13 +1108,14 @@ try:
     # Disable the stock dock so pointer checks against Omaview's desktop dock
     # at the bottom edge are not intercepted by a second Top-layer dock.
     shell("setPluginEnabled", "omarchy.dock", "false")
-    wait_for(lambda: ipc("ping") == "ok", timeout=15)
+    wait_for(plugin_loaded, timeout=15)
     shell("summon", "turbinebmw.omaview", "{}")
     wait_for(lambda: observed()["opened"] and observed()["nativeReady"] and pinned_order() == reordered)
     assert observed()["hiddenApps"] == [test_app]
     run("wtype", "Omaview Dock two")
     assert observed()["rows"] == []
     run("wtype", "-k", "Escape")
+    run("wtype", "-k", "Tab")
     pointer_move(1, 1)
     for direction in ("Down", "Right"):
         for _ in range(len(observed()["rows"])):
@@ -976,7 +1135,13 @@ try:
     run("wtype", "Omaview Dock two")
     wait_for(lambda: [r["appId"] for r in observed()["rows"]] == [test_app])
     run("wtype", "-k", "Escape")
+    assert observed()["page"] == "apps", "All apps stays up when its search is cleared"
+    run("wtype", "-k", "Tab")
+    wait_for(lambda: observed()["page"] == "overview" and observed()["controls"]["allApps"])
+    time.sleep(.3)
     print("PASS: hidden apps survive shell restart; Unhide restores launcher and search without launching", flush=True)
+    run("wtype", "-k", "Tab")
+    settled_page("apps")
     running_slot = next(d for d in pinned_slots() if d["key"] == "omaview-dock-launch")
     pointer_move(*center(running_slot))
     pointer_button("down")
@@ -1013,7 +1178,7 @@ try:
     wait_for(lambda: subprocess.run(["omarchy-shell", "shell", "ping"], env=env,
               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0, timeout=15)
     shell("setPluginEnabled", "omarchy.dock", "false")
-    wait_for(lambda: ipc("ping") == "ok", timeout=15)
+    wait_for(plugin_loaded, timeout=15)
     monitor_info = compositor()["monitors"][0]
     max_w = monitor_info["width"] * 0.85
     max_h = monitor_info["height"] * 0.85
@@ -1025,7 +1190,7 @@ try:
     assert crowded_desktop["width"] <= max_w + 0.5, (crowded_desktop["width"], max_w)
     shell("summon", "turbinebmw.omaview", "{}")
     wait_for(lambda: observed()["opened"] and observed()["panelVisible"] and len(observed()["dockSlots"]) >= 26
-             and abs(observed()["dockScale"] - 1) < 0.001 and observed()["dockFitScale"] < 1
+             and observed()["dockFitScale"] < 1
              and ((observed()["dockSlots"][-1]["x"] + observed()["dockSlots"][-1]["w"])
                   - observed()["dockSlots"][0]["x"]) <= observed()["dockWidth"] + 0.5)
     crowded_overview = observed()

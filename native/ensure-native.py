@@ -47,11 +47,19 @@ TOOL_PATHS = {
 PKG_CONFIG_LIBDIR = "/usr/lib/pkgconfig:/usr/share/pkgconfig"
 MAX_METADATA_SIZE = 64 * 1024
 SAFE_COMPONENT = re.compile(r"^[A-Za-z0-9._-]+$")
+HYPRLAND_VERSION_HEADER = "/usr/include/hyprland/src/version.h"
+# Exit codes the shell turns into notifications; 1 is any other failure.
+EXIT_BUILD_NEEDED = 3
+EXIT_RESTART_NEEDED = 4
 ARTIFACT_NAME = re.compile(r"^omaview-([0-9a-f]{64})\.so$")
 
 
 class BootstrapError(RuntimeError):
     pass
+
+
+class RestartRequired(BootstrapError):
+    """Only a new Hyprland session can load the companion."""
 
 
 def fail(message: str) -> None:
@@ -172,7 +180,7 @@ def native_loaded(hyprctl: str, environment: dict[str, str]) -> bool:
     if not versions:
         return False
     if versions[0] != PLUGIN_VERSION:
-        fail("An older native companion is still loaded. Restart your Hyprland session to finish updating Omaview.")
+        raise RestartRequired("An older native companion is still loaded. Log out and back in to finish updating Omaview.")
     return True
 
 
@@ -184,8 +192,28 @@ def running_abi(hyprctl: str, environment: dict[str, str]) -> str:
     )
     abi = version.get("abiHash") if isinstance(version, dict) else None
     if not isinstance(abi, str) or not SAFE_COMPONENT.fullmatch(abi):
-        fail("Hyprland does not expose a safe ABI identifier. This companion is tested with Hyprland 0.57.0.")
+        fail("Hyprland does not expose a safe ABI identifier. This companion is tested with Hyprland 0.57.2.")
     return abi
+
+
+def header_abi(text: str) -> str | None:
+    """The ABI string a companion built against this version.h would carry."""
+    defines = dict(re.findall(r'^#define\s+(\w+)\s+"([^"]*)"', text, re.MULTILINE))
+    parts = [defines.get("GIT_COMMIT_HASH")]
+    for tag, library in (("aq", "AQUAMARINE"), ("hu", "HYPRUTILS"), ("hg", "HYPRGRAPHICS"),
+                         ("hc", "HYPRCURSOR"), ("hlg", "HYPRLANG")):
+        version = defines.get(f"{library}_VERSION")
+        parts += [tag, version.rsplit(".", 1)[0] if version else None]
+    return None if None in parts else "_".join(parts)
+
+
+def require_matching_headers(abi: str) -> None:
+    """Hyprland refuses a companion built for another version, so an update
+    installed during this session has to wait for the next one."""
+    header, _ = trusted_file(HYPRLAND_VERSION_HEADER, "Hyprland version header")
+    installed = header_abi(Path(header).read_text("utf-8", "replace"))
+    if installed is not None and installed != abi:
+        raise RestartRequired("Hyprland was updated after this session started. Log out and back in to use Omaview.")
 
 
 def open_absolute_directory(path: Path, *, create: bool, uid: int) -> int:
@@ -536,7 +564,7 @@ def source_descriptor() -> tuple[int, str]:
     return descriptor, hash_fd(descriptor)
 
 
-def main() -> int:
+def main(load_only: bool = False) -> int:
     uid = os.getuid()
     compiler, _ = trusted_file(TOOL_PATHS["compiler"], "compiler")
     hyprctl, _ = trusted_file(TOOL_PATHS["hyprctl"], "Hyprland controller")
@@ -546,6 +574,7 @@ def main() -> int:
         return 0
 
     abi = running_abi(hyprctl, hypr_environment)
+    require_matching_headers(abi)
     compiler_flags, packages = package_inputs(pkg_config, clean_environment())
     source_fd, source_sha = source_descriptor()
     root_fd = abi_fd = build_fd = lock_fd = artifact_fd = -1
@@ -575,6 +604,8 @@ def main() -> int:
             return 0
         cached = cached_artifact(build_fd, uid, identity, digest)
         if cached is None:
+            if load_only:
+                return EXIT_BUILD_NEEDED
             cached = compile_artifact(build_path, build_fd, uid, source_fd, compiler, compiler_flags, identity, digest)
         artifact_fd, _ = cached
 
@@ -600,7 +631,10 @@ def main() -> int:
 
 if __name__ == "__main__":
     try:
-        raise SystemExit(main())
+        raise SystemExit(main(load_only="--load-only" in sys.argv[1:]))
+    except RestartRequired as error:
+        print(f"Omaview: {error}", file=sys.stderr)
+        raise SystemExit(EXIT_RESTART_NEEDED)
     except BootstrapError as error:
         print(f"Omaview: {error}", file=sys.stderr)
         raise SystemExit(1)

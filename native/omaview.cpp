@@ -10,6 +10,7 @@
 #include <hyprland/src/ipc/s1/S1.hpp>
 #include <hyprland/src/ipc/s2/S2.hpp>
 #include <hyprland/src/managers/screenshare/ScreenshareManager.hpp>
+#include <hyprland/src/output/Monitor.hpp>
 #include <hyprland/src/state/MonitorState.hpp>
 
 #include <hyprland/src/protocols/LayerShell.hpp>
@@ -29,7 +30,9 @@ PHLLS overview() {
     for (const auto& layer : Desktop::layerState()->layers()) {
         // Only the nonexclusive overview participates. Other shell panels and
         // secure surfaces keep Hyprland's normal focus policy.
-        if (layer->m_mapped && layer->m_namespace == NAMESPACE && layer->m_layerSurface && layer->m_layerSurface->m_current.keyboardInteractivity == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND)
+        const auto layerSurface = layer->m_layerSurface.lock();
+        if (layer->mapped() && layer->m_namespace == NAMESPACE && layerSurface &&
+            layerSurface->m_current.keyboardInteractivity == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND)
             return layer;
     }
     return nullptr;
@@ -45,30 +48,39 @@ void routeKeyboard() {
     // A layer can receive keyboard input without changing the active WINDOW.
     // This runs before Hyprland processes binds. A bind is still dispatched by
     // Hyprland against its real active window; unbound typing reaches QML.
-    Desktop::focusState()->rawSurfaceFocus(layer->wlSurface()->resource());
+    if (const auto wlSurface = layer->wlSurface())
+        Desktop::focusState()->rawSurfaceFocus(wlSurface->resource());
 }
 
 void copyOverviewFrames(PHLMONITOR monitor) {
     const auto layer = overview();
     if (!layer || layer->m_monitor != monitor || g_pSessionLockManager->isSessionLocked())
         return;
-    const auto surface = layer->m_layerSurface->m_surface.lock();
+    const auto layerSurface = layer->m_layerSurface.lock();
+    const auto surface = layerSurface ? layerSurface->m_surface.lock() : nullptr;
     if (!surface)
         return;
 
-    // Hyprland 0.56.2 and later skip window capture when the real window is outside
+    // Hyprland 0.57.2 skips window capture when the real window is outside
     // its monitor. Its export renderer already supports those windows.
     // Complete only Omaview's pending offscreen captures at the same output
     // commit stage as the normal manager. copy() retains all permission,
     // no-screen-share, buffer, lifetime and in-flight checks.
     // These private SDK members require -fno-access-control; no hooks or
     // changes to window geometry or the compositor's capture policy are used.
-    const auto pending = Screenshare::mgr()->m_pendingFrames;
+    const auto& mgr = Screenshare::mgr();
+    if (!mgr)
+        return;
+    const auto pending = mgr->m_pendingFrames;
+    // Hyprland 0.57 owns frames and sessions through CUniquePointer, so their
+    // weak refs can't be lock()ed (hyprutils asserts and aborts the
+    // compositor). Use the weak refs directly; expired() also skips objects
+    // that are mid-destruction.
     for (const auto& frame : pending) {
-        if (!frame || !frame->m_shared || frame->done())
+        if (frame.expired() || !frame->m_shared || frame->done())
             continue;
-        const auto session = frame->m_session;
-        if (!session || session->m_type != Screenshare::SHARE_WINDOW || session->monitor() != monitor || session->m_client != surface->client())
+        const auto& session = frame->m_session;
+        if (session.expired() || session->m_type != Screenshare::SHARE_WINDOW || session->monitor() != monitor || session->m_client != surface->client())
             continue;
         const auto window = session->m_window.lock();
         if (!window || window->isHidden())
@@ -100,7 +112,7 @@ void geometryChanged() {
     // actions. Match the goal coordinates exported by `hyprctl clients`.
     std::string geometry;
     for (const auto& window : Desktop::windowState()->windows()) {
-        if (!window->m_isMapped || window->isHidden())
+        if (!window->mapped() || window->isHidden())
             continue;
         const auto pos = window->position(Desktop::View::IGeometric::GEOMETRIC_GOAL);
         const auto size = window->size(Desktop::View::IGeometric::GEOMETRIC_GOAL);
@@ -110,7 +122,8 @@ void geometryChanged() {
     }
     if (geometry != lastGeometry) {
         lastGeometry = std::move(geometry);
-        IPC::Socket2::sock()->postEvent({"omaview", "geometry"});
+        if (const auto& s2 = IPC::Socket2::sock())
+            s2->postEvent({"omaview", "geometry"});
     }
 }
 }
@@ -125,11 +138,11 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     // workspace and focus data cannot come from different actions.
     if (!HyprlandAPI::registerHyprCtlCommand(handle, {"omaview-state", IPC::Socket1::COMMAND_MATCH_EXACT,
         [](const IPC::Socket1::SRequest&) -> IPC::Socket1::SResponse {
-            const auto& socket = IPC::Socket1::sock();
-            return "{\"clients\":" + socket->invoke("j/clients")
-                 + ",\"monitors\":" + socket->invoke("j/monitors")
-                 + ",\"workspaces\":" + socket->invoke("j/workspaces")
-                 + ",\"activewindow\":" + socket->invoke("j/activewindow") + "}";
+            const auto& s1 = IPC::Socket1::sock();
+            return "{\"clients\":" + s1->invoke("j/clients")
+                 + ",\"monitors\":" + s1->invoke("j/monitors")
+                 + ",\"workspaces\":" + s1->invoke("j/workspaces")
+                 + ",\"activewindow\":" + s1->invoke("j/activewindow") + "}";
         }}))
         throw std::runtime_error("Omaview: could not register state command");
 
@@ -156,6 +169,6 @@ APICALL EXPORT void PLUGIN_EXIT() {
     listeners.clear();
     captureListeners.clear();
     lastGeometry.clear();
-    if (IPC::Socket2::sock())
-        IPC::Socket2::sock()->postEvent({"omaview", "unloaded"});
+    if (const auto& s2 = IPC::Socket2::sock())
+        s2->postEvent({"omaview", "unloaded"});
 }

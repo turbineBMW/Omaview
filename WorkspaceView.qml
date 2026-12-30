@@ -25,13 +25,14 @@ Item {
   property bool isActive: false
   property bool showBadges: true
   property real radius: 0
-  property int animationDuration: 220
+  property int animationDuration: 140
   property int animationEasing: Easing.OutCubic
   // Resolves a Hyprland address to the Wayland toplevel to capture, and a
   // window class to an icon URL. Both are supplied by Omaview.qml.
   property var toplevelFor: null
   property var iconFor: null
 
+  signal previewReady()
   signal windowActivated(string address)
   signal windowAccepted(string address)
   signal windowCloseRequested(string address)
@@ -101,19 +102,44 @@ Item {
   // instead of every delegate being rebuilt.
   ListModel { id: windows }
 
+  // Compact geometry events retain the other client objects by identity.
+  // Keep a stable address index and only touch rows whose data changed.
+  property var previousClients: ({})
+  property var indices: ({})
+  property double lastMotionAt: 0
+  property int motionDuration: animationDuration
+
   function syncWindows() {
-    var seen = ({})
+    var next = ({})
+    var moved = false
     for (var i = 0; i < clients.length; i++) {
       var c = clients[i]
-      seen[c.address] = true
+      next[c.address] = c
+      var prev = previousClients[c.address]
+      if (prev === c) continue
+      if (!moved && prev && (prev.x !== c.x || prev.y !== c.y || prev.w !== c.w || prev.h !== c.h)) {
+        // A resize or drag can send a new target every frame. Follow those
+        // changes closely instead of trailing each one by the full animation.
+        var now = Date.now()
+        motionDuration = now - lastMotionAt < 50 ? Math.min(32, animationDuration) : animationDuration
+        lastMotionAt = now
+        moved = true
+      }
       var row = { address: c.address, cx: c.x, cy: c.y, cw: c.w, ch: c.h, cls: c.cls,
                   title: c.title, floating: c.floating === true, focused: c.focused === true }
-      var at = -1
-      for (var j = 0; j < windows.count; j++) if (windows.get(j).address === c.address) { at = j; break }
-      if (at >= 0) windows.set(at, row)
-      else windows.append(row)
+      var at = indices[c.address]
+      if (at !== undefined) windows.set(at, row)
+      else {
+        indices[c.address] = windows.count
+        windows.append(row)
+      }
     }
-    for (var k = windows.count - 1; k >= 0; k--) if (!seen[windows.get(k).address]) windows.remove(k)
+    if (windows.count > clients.length) {
+      for (var k = windows.count - 1; k >= 0; k--) if (!next[windows.get(k).address]) windows.remove(k)
+      indices = ({})
+      for (var j = 0; j < windows.count; j++) indices[windows.get(j).address] = j
+    }
+    previousClients = next
   }
   onClientsChanged: syncWindows()
   Component.onCompleted: syncWindows()
@@ -122,7 +148,7 @@ Item {
     id: edgeMask
     anchors.fill: parent
     visible: false
-    layer.enabled: true
+    layer.enabled: flick.layer.enabled
 
     Rectangle {
       anchors.fill: parent
@@ -139,6 +165,7 @@ Item {
 
   Item {
     id: flick
+    visible: view.captureBottom > view.captureTop
     anchors.fill: parent
 
     // The mask is a sibling of this layer: a mask inside the item it masks
@@ -167,7 +194,7 @@ Item {
         fillMode: Image.PreserveAspectCrop
         asynchronous: true
         cache: true
-        sourceSize.width: Math.round(view.wallW * 2)
+        sourceSize.width: Math.round(view.wallW * Screen.devicePixelRatio)
       }
 
       MouseArea {
@@ -192,11 +219,12 @@ Item {
         required property bool floating
         required property bool focused
         readonly property var toplevel: view.toplevelFor ? view.toplevelFor(address) : null
-        readonly property bool previewActive: view.live && view.visible
-          && view.captureBottom > view.captureTop
-          && x + width > 0 && x < view.width
+        // Skip clipping and compositing completely offscreen windows too.
+        visible: x + width > 0 && x < view.width
           && y + height > view.captureTop && y < view.captureBottom
+        readonly property bool previewActive: view.live && visible
         readonly property bool hasPreview: capture.hasContent
+        onHasPreviewChanged: if (hasPreview) view.previewReady()
 
         x: view.originX + cx * view.s
         y: cy * view.s
@@ -211,10 +239,10 @@ Item {
         border.width: (win.focused && view.isActive) || hover.containsMouse ? Math.max(1, Style.space(2)) : 0
         border.color: Color.accent
 
-        Behavior on x { NumberAnimation { duration: view.animationDuration; easing.type: view.animationEasing } }
-        Behavior on y { NumberAnimation { duration: view.animationDuration; easing.type: view.animationEasing } }
-        Behavior on width { NumberAnimation { duration: view.animationDuration; easing.type: view.animationEasing } }
-        Behavior on height { NumberAnimation { duration: view.animationDuration; easing.type: view.animationEasing } }
+        Behavior on x { enabled: view.live; NumberAnimation { duration: view.motionDuration; easing.type: view.animationEasing } }
+        Behavior on y { enabled: view.live; NumberAnimation { duration: view.motionDuration; easing.type: view.animationEasing } }
+        Behavior on width { enabled: view.live; NumberAnimation { duration: view.motionDuration; easing.type: view.animationEasing } }
+        Behavior on height { enabled: view.live; NumberAnimation { duration: view.motionDuration; easing.type: view.animationEasing } }
 
         ScreencopyView {
           id: capture
@@ -276,6 +304,38 @@ Item {
             else view.windowAccepted(win.address)
           }
         }
+
+        // Always there on the workspace in front: a finger can't hover, and
+        // has no middle button.
+        Rectangle {
+          visible: view.isActive && win.width >= Style.space(140) && win.height >= Style.space(100)
+          anchors.top: parent.top
+          anchors.right: parent.right
+          anchors.margins: Style.space(8)
+          width: Style.space(40)
+          height: width
+          radius: width / 2
+          color: closeArea.pressed || closeArea.containsMouse ? Color.accent : Util.alpha(Color.background, 0.8)
+          border.width: 1
+          border.color: Util.alpha(Color.foreground, 0.25)
+
+          Text {
+            anchors.centerIn: parent
+            textFormat: Text.PlainText
+            text: "\u{F0156}"
+            color: closeArea.pressed || closeArea.containsMouse ? Color.background : Color.foreground
+            font.family: Style.font.family
+            font.pixelSize: Style.font.heading
+          }
+
+          MouseArea {
+            id: closeArea
+            anchors.fill: parent
+            anchors.margins: -Style.space(6)
+            hoverEnabled: true
+            onClicked: view.windowCloseRequested(win.address)
+          }
+        }
       }
     }
 
@@ -311,7 +371,7 @@ Item {
       readonly property string target: modelData < 0 ? view.offscreenLeft : view.offscreenRight
       visible: target !== ""
       z: 4
-      width: Style.space(32)
+      width: Style.space(48)
       height: width
       radius: width / 2
       x: modelData < 0 ? view.originX + Style.space(8) : view.originX + view.wallW - width - Style.space(8)
@@ -326,7 +386,7 @@ Item {
         text: chip.modelData < 0 ? "‹" : "›"
         color: chipArea.containsMouse ? Color.background : Color.foreground
         font.family: Style.font.family
-        font.pixelSize: Style.space(24)
+        font.pixelSize: Style.space(32)
       }
 
       MouseArea {
